@@ -265,12 +265,3 @@ python3 -m verl.trainer.main_ppo \
     trainer.default_local_dir="${OUTPUT_DIR}" \
     "$@" 2>&1 | tee "${LOG_FILE}"
 
-
-sleep 200
-bash /mnt/data/user_workspace/xieweiwei/OPD/verl/sample_token_reverse_kl_8b.sh
-
-sleep 60
-bash /mnt/data/user_workspace/xieweiwei/OPD/verl/actor2ck.sh
-
-sleep 20
-bash /mnt/data/user_workspace/xieweiwei/AIME25/run_progressive_aime25.sh
