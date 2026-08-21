@@ -21,6 +21,9 @@ sync_teacher_weights: false
 # Keep this fixed when sync_teacher_weights=true.
 teacher_update_mode: fixed
 
+# Number of complete epochs between Student-to-Teacher updates in epoch mode.
+teacher_update_interval_epochs: 1
+
 # Optional online teacher-continuation weighting for sampled-token PG-OPD.
 continuation:
   _target_: verl.workers.config.DistillationContinuationConfig

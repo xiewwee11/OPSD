@@ -359,6 +359,10 @@ class DistillationConfig(BaseConfig):
         configured Teacher checkpoint frozen for the whole run. ``epoch`` keeps it
         frozen within each epoch and copies the Student actor weights to it after a
         complete epoch. This must remain ``fixed`` when ``sync_teacher_weights=true``.
+    teacher_update_interval_epochs (int):
+        Number of completed epochs between Student-to-Teacher updates when
+        ``teacher_update_mode='epoch'``. Must be a positive integer and remains 1
+        by default to preserve the once-per-epoch behavior.
 
     NOTE: The `teacher_model` entry is in the `teacher_models` dict by default.
     Since it is popped when other teacher entries are added, using `teacher_model` as
@@ -391,6 +395,7 @@ class DistillationConfig(BaseConfig):
     distillation_loss: DistillationLossConfig = field(default_factory=DistillationLossConfig)
     sync_teacher_weights: bool = False
     teacher_update_mode: str = "fixed"
+    teacher_update_interval_epochs: int = 1
     continuation: DistillationContinuationConfig = field(default_factory=DistillationContinuationConfig)
 
     def __post_init__(self):
@@ -399,6 +404,16 @@ class DistillationConfig(BaseConfig):
             raise ValueError(
                 f"Unsupported teacher_update_mode={self.teacher_update_mode!r}. "
                 f"Supported modes are: {sorted(valid_teacher_update_modes)}."
+            )
+        if (
+            isinstance(self.teacher_update_interval_epochs, bool)
+            or not isinstance(self.teacher_update_interval_epochs, int)
+            or self.teacher_update_interval_epochs <= 0
+        ):
+            raise ValueError("teacher_update_interval_epochs must be a positive integer.")
+        if self.teacher_update_mode != "epoch" and self.teacher_update_interval_epochs != 1:
+            raise ValueError(
+                "teacher_update_interval_epochs may be greater than 1 only in teacher_update_mode='epoch'."
             )
         if self.sync_teacher_weights and self.teacher_update_mode != "fixed":
             raise ValueError(
@@ -448,6 +463,27 @@ class DistillationConfig(BaseConfig):
                 f"the distillation resource pool size "
                 f"({self.n_gpus_per_node=} * {self.nnodes=} = {total_pool_size})."
             )
+
+    def should_refresh_epoch_teacher(
+        self,
+        *,
+        global_steps: int,
+        steps_per_epoch: int,
+        total_training_steps: int,
+        teacher_manager_available: bool,
+    ) -> bool:
+        """Return whether the current step is a scheduled epoch Teacher refresh."""
+        if (
+            self.teacher_update_mode != "epoch"
+            or not teacher_manager_available
+            or steps_per_epoch <= 0
+            or global_steps <= 0
+            or global_steps >= total_training_steps
+            or global_steps % steps_per_epoch != 0
+        ):
+            return False
+        completed_epoch = global_steps // steps_per_epoch
+        return completed_epoch % self.teacher_update_interval_epochs == 0
 
     def _resolve_teacher_models(self) -> dict[str, DistillationTeacherModelConfig]:
         assert "teacher_model" in self.teacher_models

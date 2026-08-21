@@ -17,24 +17,26 @@ if (( ${#GPU_IDS[@]} != 8 )); then
     exit 2
 fi
 
-STUDENT_MODEL="${STUDENT_MODEL:-/Qwen3-8B-Instruct}"
-TEACHER_MODEL="${TEACHER_MODEL:-/Qwen3-8B-Instruct}"
+STUDENT_MODEL="${STUDENT_MODEL:-/Qwen3-8B}"
+TEACHER_MODEL="${TEACHER_MODEL:-/Qwen3-8B}"
+
+STUDENT_ENABLE_THINKING="${STUDENT_ENABLE_THINKING:-false}"
+TEACHER_ENABLE_THINKING="${TEACHER_ENABLE_THINKING:-false}"
+
+THINKING_TAG="s-${STUDENT_ENABLE_THINKING}_t-${TEACHER_ENABLE_THINKING}"
 
 # fixed: Teacher stays at TEACHER_MODEL for the whole run.
 # epoch: Teacher starts at TEACHER_MODEL, stays frozen within each epoch, and
 #        receives the latest Student weights once a complete epoch finishes.
 TEACHER_UPDATE_MODE="${TEACHER_UPDATE_MODE:-fixed}"
-if [[ "${TEACHER_UPDATE_MODE}" != "fixed" && "${TEACHER_UPDATE_MODE}" != "epoch" ]]; then
-    echo "Error: TEACHER_UPDATE_MODE must be fixed or epoch; got ${TEACHER_UPDATE_MODE}" >&2
-    exit 2
-fi
+
 
 TRAIN_FILE="${TRAIN_FILE:-/mnt/data/user_workspace/xieweiwei/OPD/verl/limo_sparse.parquet}"
 VAL_FILE="${VAL_FILE:-/mnt/data/user_workspace/xieweiwei/OPD/verl/limo_val.parquet}"
 
 export STUDENT_MODEL_USE_SHM="${STUDENT_MODEL_USE_SHM:-true}"
 
-OUTPUT_DIR="${OUTPUT_DIR:-./output/qwen3_8b_instruct_k1_pg_continuation_${TEACHER_UPDATE_MODE}_teacher}"
+OUTPUT_DIR="${OUTPUT_DIR:-./output/qwen3_8b_k1_pg_continuation_${TEACHER_UPDATE_MODE}_${THINKING_TAG}_teacher}"
 LOG_DIR="${LOG_DIR:-./logs}"
 
 mkdir -p "${OUTPUT_DIR}" "${LOG_DIR}"
@@ -113,7 +115,7 @@ CONTINUATION_MAX_IN_FLIGHT="${CONTINUATION_MAX_IN_FLIGHT:-12}"
 # ============================================================
 
 PROJECT_NAME="${PROJECT_NAME:-k1_pg_continuation_8h100}"
-EXPERIMENT_NAME="${EXPERIMENT_NAME:-qwen3_8b_instruct_${TEACHER_UPDATE_MODE}_k1_pg_continuation_sparse_n${ROLLOUT_N}}"
+EXPERIMENT_NAME="${EXPERIMENT_NAME:-qwen3_8b_${TEACHER_UPDATE_MODE}_${THINKING_TAG}_k1_pg_continuation_sparse_n${ROLLOUT_N}}"
 
 TIMESTAMP="$(date '+%Y%m%d-%H%M%S')"
 LOG_FILE="${LOG_DIR}/${EXPERIMENT_NAME}-${TIMESTAMP}.log"
@@ -155,6 +157,7 @@ python3 -m verl.trainer.main_ppo \
     data.train_max_samples=-1 \
     \
     actor_rollout_ref.model.path="${STUDENT_MODEL}" \
+    actor_rollout_ref.model.enable_thinking=${STUDENT_ENABLE_THINKING} \
     actor_rollout_ref.model.use_remove_padding=true \
     actor_rollout_ref.model.enable_gradient_checkpointing=true \
     actor_rollout_ref.model.enable_activation_offload=false \
@@ -229,7 +232,7 @@ python3 -m verl.trainer.main_ppo \
     distillation.distillation_loss.loss_max_clamp=10.0 \
     distillation.distillation_loss.log_prob_min_clamp=null \
     distillation.teacher_models.teacher_model.model_path="${TEACHER_MODEL}" \
-    distillation.teacher_models.teacher_model.apply_chat_template_kwargs='{enable_thinking: false}' \
+    distillation.teacher_models.teacher_model.apply_chat_template_kwargs="{enable_thinking: ${TEACHER_ENABLE_THINKING}}" \
     distillation.teacher_models.teacher_model.inference.name=vllm \
     distillation.teacher_models.teacher_model.inference.tensor_model_parallel_size=${TEACHER_TP} \
     distillation.teacher_models.teacher_model.inference.data_parallel_size=${TEACHER_DP} \

@@ -387,6 +387,7 @@ class PPOTrainer(ABC):
                 self._start_profiling()
                 batch = self.step(metrics, self.timing_raw)
                 self._stop_profiling()
+                self._update_sync_curriculum(batch, metrics)
 
                 # 2. save checkpoint
                 if self.config.trainer.save_freq > 0 and (
@@ -560,12 +561,66 @@ class PPOTrainer(ABC):
         """Called after sampling a batch from replay buffer."""
         return
 
+    def _update_sync_curriculum(self, batch: KVBatchMeta, metrics: dict[str, Any]) -> None:
+        """Record rollout progress and rebuild the next epoch's sync sampler order."""
+        if self.trainer_mode != "sync":
+            return
+
+        train_sampler = self.train_dataloader.sampler
+        real_tags = [tag for tag in batch.tags if not tag.get("is_padding", False)]
+        selector_tags = [tag for tag in real_tags if "teacher_prompt_selector_fallback" in tag]
+        selector_config = self.config.data.get("teacher_prompt_selector", None)
+        if selector_config is not None and selector_config.get("enabled", False) and real_tags:
+            metrics["teacher_prompt_selector/coverage_rate"] = len(selector_tags) / len(real_tags)
+            if selector_tags:
+                fallback_count = sum(tag["teacher_prompt_selector_fallback"] for tag in selector_tags)
+                metrics["teacher_prompt_selector/success_rate"] = 1.0 - fallback_count / len(selector_tags)
+                metrics["teacher_prompt_selector/fallback_rate"] = fallback_count / len(selector_tags)
+                progress = [
+                    tag["teacher_prompt_selector_reasoning_progress"]
+                    for tag in selector_tags
+                    if not tag["teacher_prompt_selector_fallback"]
+                    and "teacher_prompt_selector_reasoning_progress" in tag
+                ]
+                metrics["teacher_prompt_selector/reasoning_progress_mean"] = (
+                    sum(progress) / len(progress) if progress else 0.0
+                )
+                selected_nodes = [
+                    tag["teacher_prompt_selector_selected_nodes"]
+                    for tag in selector_tags
+                    if "teacher_prompt_selector_selected_nodes" in tag
+                ]
+                metrics["teacher_prompt_selector/selected_nodes_mean"] = (
+                    sum(selected_nodes) / len(selected_nodes) if selected_nodes else 0.0
+                )
+
+        if hasattr(train_sampler, "record_progress"):
+            sample_keys = []
+            selections = []
+            for tag in real_tags:
+                sample_key = tag.get("curriculum_sample_key")
+                reasoning_progress = tag.get("curriculum_reasoning_progress")
+                if sample_key is None or reasoning_progress is None:
+                    continue
+                sample_keys.append(sample_key)
+                selections.append({"fallback": False, "reasoning_progress": reasoning_progress})
+            if sample_keys:
+                train_sampler.record_progress(sample_keys, selections)
+
+        if self.global_steps % len(self.train_dataloader) == 0 and hasattr(train_sampler, "advance_epoch"):
+            train_sampler.advance_epoch()
+
     def should_refresh_epoch_teacher(self) -> bool:
-        """Whether this step completed an epoch that has another epoch after it."""
-        if self.teacher_checkpoint_manager is None:
+        """Whether this step completed a scheduled Teacher-refresh epoch."""
+        if self.distillation_config is None:
             return False
         steps_per_epoch = len(self.train_dataloader)
-        return self.global_steps % steps_per_epoch == 0 and self.global_steps < self.total_training_steps
+        return self.distillation_config.should_refresh_epoch_teacher(
+            global_steps=self.global_steps,
+            steps_per_epoch=steps_per_epoch,
+            total_training_steps=self.total_training_steps,
+            teacher_manager_available=self.teacher_checkpoint_manager is not None,
+        )
 
     def refresh_epoch_teacher(self) -> None:
         """Copy the current Student actor snapshot to the dedicated Teacher replicas."""

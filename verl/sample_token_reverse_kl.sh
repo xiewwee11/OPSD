@@ -21,20 +21,20 @@ STUDENT_MODEL="${STUDENT_MODEL:-/Qwen3-4B}"
 TEACHER_MODEL="${TEACHER_MODEL:-/Qwen3-4B}"
 
 # fixed: Teacher stays at TEACHER_MODEL for the whole run.
-# epoch: Teacher starts at TEACHER_MODEL, stays frozen within each epoch, and
-#        receives the latest Student weights once a complete epoch finishes.
+# epoch: Teacher starts at TEACHER_MODEL, stays frozen between refreshes, and
+#        receives the latest Student weights at the configured epoch interval.
 TEACHER_UPDATE_MODE="${TEACHER_UPDATE_MODE:-fixed}"
-if [[ "${TEACHER_UPDATE_MODE}" != "fixed" && "${TEACHER_UPDATE_MODE}" != "epoch" ]]; then
-    echo "Error: TEACHER_UPDATE_MODE must be fixed or epoch; got ${TEACHER_UPDATE_MODE}" >&2
-    exit 2
-fi
+
+TEACHER_UPDATE_INTERVAL_EPOCHS="${TEACHER_UPDATE_INTERVAL_EPOCHS:-1}"
+TEACHER_UPDATE_TAG="${TEACHER_UPDATE_MODE}"
+
 
 TRAIN_FILE="${TRAIN_FILE:-/mnt/data/user_workspace/xieweiwei/OPD/verl/limo_sparse.parquet}"
 VAL_FILE="${VAL_FILE:-/mnt/data/user_workspace/xieweiwei/OPD/verl/limo_val.parquet}"
 
 export STUDENT_MODEL_USE_SHM="${STUDENT_MODEL_USE_SHM:-true}"
 
-OUTPUT_DIR="${OUTPUT_DIR:-./output/qwen3_4b_k1_pg_continuation_${TEACHER_UPDATE_MODE}_teacher}"
+OUTPUT_DIR="${OUTPUT_DIR:-./output/qwen3_4b_continuation_${TEACHER_UPDATE_TAG}}"
 LOG_DIR="${LOG_DIR:-./logs}"
 
 mkdir -p "${OUTPUT_DIR}" "${LOG_DIR}"
@@ -113,7 +113,7 @@ CONTINUATION_MAX_IN_FLIGHT="${CONTINUATION_MAX_IN_FLIGHT:-16}"
 # ============================================================
 
 PROJECT_NAME="${PROJECT_NAME:-k1_pg_continuation_8h100}"
-EXPERIMENT_NAME="${EXPERIMENT_NAME:-qwen3_4b_6student_2teacher_${TEACHER_UPDATE_MODE}_k1_pg_continuation_sparse_n${ROLLOUT_N}}"
+EXPERIMENT_NAME="${EXPERIMENT_NAME:-qwen3_4b_6student_2teacher_${TEACHER_UPDATE_TAG}_k1_pg_continuation_sparse_n${ROLLOUT_N}}"
 
 TIMESTAMP="$(date '+%Y%m%d-%H%M%S')"
 LOG_FILE="${LOG_DIR}/${EXPERIMENT_NAME}-${TIMESTAMP}.log"
@@ -155,6 +155,7 @@ python3 -m verl.trainer.main_ppo \
     data.train_max_samples=-1 \
     \
     actor_rollout_ref.model.path="${STUDENT_MODEL}" \
+    actor_rollout_ref.model.enable_thinking=false \
     actor_rollout_ref.model.use_remove_padding=true \
     actor_rollout_ref.model.enable_gradient_checkpointing=true \
     actor_rollout_ref.model.enable_activation_offload=false \
@@ -213,6 +214,7 @@ python3 -m verl.trainer.main_ppo \
     distillation.enabled=true \
     distillation.sync_teacher_weights=false \
     distillation.teacher_update_mode=${TEACHER_UPDATE_MODE} \
+    distillation.teacher_update_interval_epochs=${TEACHER_UPDATE_INTERVAL_EPOCHS} \
     distillation.continuation.enabled=true \
     distillation.continuation.trigger_threshold=${CONTINUATION_TRIGGER_THRESHOLD} \
     distillation.continuation.max_tokens=${CONTINUATION_MAX_TOKENS} \
@@ -264,4 +266,3 @@ python3 -m verl.trainer.main_ppo \
     trainer.experiment_name="${EXPERIMENT_NAME}" \
     trainer.default_local_dir="${OUTPUT_DIR}" \
     "$@" 2>&1 | tee "${LOG_FILE}"
-

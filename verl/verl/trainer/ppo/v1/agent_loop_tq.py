@@ -279,22 +279,34 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                 )
             fields.append(field)
             prompt_len, response_len = field["prompts"].size(0), field["responses"].size(0)
-            tags.append(
-                {
-                    "status": "success",
-                    "prompt_len": prompt_len,
-                    "response_len": response_len,
-                    "seq_len": prompt_len + response_len,
-                    # These tags are used for off-policy staleness control, if a trajectory
-                    # spans too many global steps, we need to filter it out.
-                    # global_steps: which global steps this sample is from dataloader
-                    "global_steps": kwargs["global_steps"],
-                    # min_global_steps: start generation model weights version of this trajectory
-                    "min_global_steps": field["extra_fields"].get("min_global_steps"),
-                    # max_global_steps: end generation model weights version of this trajectory
-                    "max_global_steps": field["extra_fields"].get("max_global_steps"),
-                }
-            )
+            tag = {
+                "status": "success",
+                "prompt_len": prompt_len,
+                "response_len": response_len,
+                "seq_len": prompt_len + response_len,
+                # These tags are used for off-policy staleness control, if a trajectory
+                # spans too many global steps, we need to filter it out.
+                # global_steps: which global steps this sample is from dataloader
+                "global_steps": kwargs["global_steps"],
+                # min_global_steps: start generation model weights version of this trajectory
+                "min_global_steps": field["extra_fields"].get("min_global_steps"),
+                # max_global_steps: end generation model weights version of this trajectory
+                "max_global_steps": field["extra_fields"].get("max_global_steps"),
+            }
+            dag_selection = field["extra_fields"].get("dag_selection")
+            if isinstance(dag_selection, dict):
+                fallback = bool(dag_selection.get("fallback", True))
+                tag["teacher_prompt_selector_fallback"] = fallback
+                reasoning_progress = dag_selection.get("reasoning_progress")
+                if type(reasoning_progress) in (int, float) and 0 <= reasoning_progress <= 1:
+                    tag["teacher_prompt_selector_reasoning_progress"] = float(reasoning_progress)
+                    if not fallback:
+                        tag["curriculum_sample_key"] = str(kwargs["index"])
+                        tag["curriculum_reasoning_progress"] = float(reasoning_progress)
+                selected_steps = dag_selection.get("selected_steps")
+                if isinstance(selected_steps, list):
+                    tag["teacher_prompt_selector_selected_nodes"] = len(selected_steps)
+            tags.append(tag)
 
         await tq.async_kv_batch_put(
             keys=keys,

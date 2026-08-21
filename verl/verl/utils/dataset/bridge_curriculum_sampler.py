@@ -80,7 +80,31 @@ class BridgeCurriculumSampler(Sampler[int]):
             range(len(self.dataset)),
             key=lambda index: (-self.scores[self.sample_keys[index]], self.tie_rank[index]),
         )
-        return build_bridge_order(sorted_indices, self.batch_size, self.bridge_size)
+        remainder = len(sorted_indices) % self.batch_size
+        if remainder == 0:
+            return build_bridge_order(sorted_indices, self.batch_size, self.bridge_size)
+
+        full_batch_size = len(sorted_indices) - remainder
+        if full_batch_size == 0:
+            raise ValueError(
+                f"Dataset size {len(sorted_indices)} must contain at least one complete batch of "
+                f"size {self.batch_size}."
+            )
+
+        # Randomly choose the final full batch from the last batch plus the
+        # remainder. Keep the chosen samples in difficulty order, and append
+        # the deferred samples so DataLoader(drop_last=True) skips only them.
+        tail_start = full_batch_size - self.batch_size
+        prefix = sorted_indices[:tail_start]
+        tail_pool = sorted_indices[tail_start:]
+        shuffled_tail = list(tail_pool)
+        random.Random(self.seed + self.epoch).shuffle(shuffled_tail)
+        selected_tail = set(shuffled_tail[: self.batch_size])
+        active_tail = [index for index in tail_pool if index in selected_tail]
+        deferred_tail = [index for index in tail_pool if index not in selected_tail]
+
+        active_indices = prefix + active_tail
+        return build_bridge_order(active_indices, self.batch_size, self.bridge_size) + deferred_tail
 
     def record_progress(self, sample_keys: Any, selections: Any) -> None:
         if selections is None:
