@@ -42,6 +42,8 @@ class SamplingConfig(BaseConfig):
     top_p: float = 1.0
     do_sample: bool = True
     n: int = 1
+    # Optional per-request generation limit. Used by validation rollouts when set.
+    max_tokens: Optional[int] = None
 
 
 @dataclass
