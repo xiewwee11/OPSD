@@ -127,7 +127,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             repetition_penalty=1.0,
             logprobs=config.calculate_log_probs,
         )
-        if self.distillation_enabled and self.use_student_topk_teacher and not validate:
+        if self.distillation_enabled and getattr(self, "use_student_topk_teacher", False) and not validate:
             sampling_params["logprobs"] = self.distillation_config.distillation_loss.topk
 
         # override sampling params for validation
@@ -270,7 +270,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             field["multi_modal_inputs"] = multi_modal_inputs
             _validate_teacher_output_lengths(field, input_ids.size(0), trajectory_key)
             _validate_continuation_outputs(field, responses.size(0), trajectory_key)
-            if self.use_student_topk_teacher and not validate:
+            if getattr(self, "use_student_topk_teacher", False) and not validate:
                 _validate_student_topk_ids(
                     field,
                     expected_length=responses.size(0),

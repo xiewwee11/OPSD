@@ -552,6 +552,8 @@ class AgentLoopWorker:
 
         # Online policy distillation
         self.distillation_enabled = is_distillation_enabled(config.distillation)
+        self.use_student_topk_teacher = False
+        self.use_training_side_teacher = False
         if self.distillation_enabled:
             self.distillation_config = omega_conf_to_dataclass(config.distillation)
             self.teacher_key: str = config.distillation.teacher_key
