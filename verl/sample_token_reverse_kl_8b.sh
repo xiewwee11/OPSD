@@ -8,13 +8,14 @@ cd "${SCRIPT_DIR}"
 # Paths
 # ============================================================
 
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 export PYTHONUNBUFFERED=1
 
-IFS=',' read -r -a GPU_IDS <<< "${CUDA_VISIBLE_DEVICES}"
-if (( ${#GPU_IDS[@]} != 8 )); then
-    echo "Error: this launch config requires exactly 8 visible GPUs; got CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}" >&2
-    exit 2
+if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+    IFS=',' read -r -a GPU_IDS <<< "${CUDA_VISIBLE_DEVICES}"
+    if (( ${#GPU_IDS[@]} != 8 )); then
+        echo "Error: scheduler assigned ${#GPU_IDS[@]} GPUs; this launch requires 8." >&2
+        exit 2
+    fi
 fi
 
 STUDENT_MODEL="${STUDENT_MODEL:-/Qwen3-8B}"
@@ -28,16 +29,17 @@ THINKING_TAG="s-${STUDENT_ENABLE_THINKING}_t-${TEACHER_ENABLE_THINKING}"
 # fixed: Teacher stays at TEACHER_MODEL for the whole run.
 # epoch: Teacher starts at TEACHER_MODEL, stays frozen within each epoch, and
 #        receives the latest Student weights once a complete epoch finishes.
-TEACHER_UPDATE_MODE="${TEACHER_UPDATE_MODE:-fixed}"
+TEACHER_UPDATE_MODE="${TEACHER_UPDATE_MODE:-epoch}"
+TEACHER_UPDATE_INTERVAL_EPOCHS="${TEACHER_UPDATE_INTERVAL_EPOCHS:-2}"
 
 
 TRAIN_FILE="${TRAIN_FILE:-/mnt/data/user_workspace/xieweiwei/OPD/verl/limo_sparse.parquet}"
-VAL_FILE="${VAL_FILE:-/mnt/data/user_workspace/xieweiwei/OPD/verl/limo_val.parquet}"
+VAL_FILE="${VAL_FILE:-/mnt/shared/guoshaoxiong/datasets/aime25_eval_math_standard.parquet}"
 
 export STUDENT_MODEL_USE_SHM="${STUDENT_MODEL_USE_SHM:-true}"
 
-OUTPUT_DIR="${OUTPUT_DIR:-./output/qwen3_8b_k1_pg_continuation_${TEACHER_UPDATE_MODE}_${THINKING_TAG}_teacher}"
-LOG_DIR="${LOG_DIR:-./logs}"
+OUTPUT_DIR="${OUTPUT_DIR:-/mnt/shared/guoshaoxiong/models/OPSD/sequential/qwen3_8b_k1_pg_continuation_${TEACHER_UPDATE_MODE}_${THINKING_TAG}_teacher}"
+LOG_DIR="${LOG_DIR:-/mnt/shared/guoshaoxiong/models/OPSD/logs}"
 
 mkdir -p "${OUTPUT_DIR}" "${LOG_DIR}"
 
@@ -70,17 +72,25 @@ fi
 PPO_MAX_TOKEN_LEN_PER_GPU="${PPO_MAX_TOKEN_LEN_PER_GPU:-28000}"
 
 ACTOR_LR="${ACTOR_LR:-5e-6}"
-TOTAL_EPOCHS="${TOTAL_EPOCHS:-5}"
+TOTAL_EPOCHS="${TOTAL_EPOCHS:-8}"
+EVAL_FREQ="${EVAL_FREQ:-10}"
+EVAL_BATCH_SIZE="${EVAL_BATCH_SIZE:-30}"
+VAL_MAX_SAMPLES="${VAL_MAX_SAMPLES:--1}"
 
-# Approximately one checkpoint per 690-question epoch at batch size 24.
-SAVE_FREQ="${SAVE_FREQ:-23}"
+# 24 global steps per epoch; checkpoint every two epochs in the 8-epoch run.
+SAVE_FREQ="${SAVE_FREQ:-48}"
 
 # ============================================================
 # Rollout
 # ============================================================
 
+# Training trajectories remain capped at 8192 tokens.  Validation gets its own
+# request cap, so AIME can use more reasoning tokens without enlarging training
+# tensors.
 MAX_RESPONSE_LENGTH="${MAX_RESPONSE_LENGTH:-8192}"
-STUDENT_MAX_MODEL_LEN="${STUDENT_MAX_MODEL_LEN:-12480}"
+EVAL_MAX_RESPONSE_LENGTH="${EVAL_MAX_RESPONSE_LENGTH:-12288}"
+# 2048 prompt tokens + 12288 validation tokens require a 14336-token context.
+STUDENT_MAX_MODEL_LEN="${STUDENT_MAX_MODEL_LEN:-14336}"
 
 ROLLOUT_N="${ROLLOUT_N:-1}"
 ROLLOUT_TP="${ROLLOUT_TP:-1}"
@@ -119,6 +129,7 @@ EXPERIMENT_NAME="${EXPERIMENT_NAME:-qwen3_8b_${TEACHER_UPDATE_MODE}_${THINKING_T
 
 TIMESTAMP="$(date '+%Y%m%d-%H%M%S')"
 LOG_FILE="${LOG_DIR}/${EXPERIMENT_NAME}-${TIMESTAMP}.log"
+HYDRA_RUN_DIR="${HYDRA_RUN_DIR:-${LOG_DIR}/hydra/${EXPERIMENT_NAME}-${TIMESTAMP}}"
 
 # ============================================================
 # Launch
@@ -144,8 +155,8 @@ python3 -m verl.trainer.main_ppo \
     +data.teacher_prompt_selector.max_retries=${DAG_PROMPT_SELECTOR_MAX_RETRIES} \
     +data.teacher_prompt_selector.enable_thinking=false \
     data.train_batch_size=${TRAIN_BATCH_SIZE} \
-    data.val_batch_size=1 \
-    data.val_max_samples=1 \
+    data.val_batch_size=${EVAL_BATCH_SIZE} \
+    data.val_max_samples=${VAL_MAX_SAMPLES} \
     data.validation_shuffle=false \
     data.max_prompt_length=2048 \
     data.max_response_length=${MAX_RESPONSE_LENGTH} \
@@ -153,7 +164,7 @@ python3 -m verl.trainer.main_ppo \
     data.truncation=error \
     data.shuffle=${DATA_SHUFFLE} \
     data.seed=42 \
-    data.dataloader_num_workers=6 \
+    data.dataloader_num_workers=0 \
     data.train_max_samples=-1 \
     \
     actor_rollout_ref.model.path="${STUDENT_MODEL}" \
@@ -191,6 +202,7 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.rollout.pipeline_model_parallel_size=${ROLLOUT_PP} \
     actor_rollout_ref.rollout.prompt_length=2048 \
     actor_rollout_ref.rollout.response_length=${MAX_RESPONSE_LENGTH} \
+    +actor_rollout_ref.rollout.val_kwargs.max_tokens=${EVAL_MAX_RESPONSE_LENGTH} \
     actor_rollout_ref.rollout.max_model_len=${STUDENT_MAX_MODEL_LEN} \
     actor_rollout_ref.rollout.temperature=1.0 \
     actor_rollout_ref.rollout.top_p=1.0 \
@@ -208,7 +220,7 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=true \
     actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=${PPO_MAX_TOKEN_LEN_PER_GPU} \
     actor_rollout_ref.rollout.checkpoint_engine.backend=nccl \
-    actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=512 \
+    actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=256 \
     +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.nccl.rebuild_group=false \
     actor_rollout_ref.rollout.disable_log_stats=false \
     actor_rollout_ref.rollout.agent.num_workers=${AGENT_NUM_WORKERS} \
@@ -216,6 +228,7 @@ python3 -m verl.trainer.main_ppo \
     distillation.enabled=true \
     distillation.sync_teacher_weights=false \
     distillation.teacher_update_mode=${TEACHER_UPDATE_MODE} \
+    distillation.teacher_update_interval_epochs=${TEACHER_UPDATE_INTERVAL_EPOCHS} \
     distillation.continuation.enabled=true \
     distillation.continuation.trigger_threshold=${CONTINUATION_TRIGGER_THRESHOLD} \
     distillation.continuation.max_tokens=${CONTINUATION_MAX_TOKENS} \
@@ -246,7 +259,7 @@ python3 -m verl.trainer.main_ppo \
     distillation.teacher_models.teacher_model.inference.enable_prefix_caching=true \
     distillation.teacher_models.teacher_model.inference.enforce_eager=false \
     distillation.teacher_models.teacher_model.inference.checkpoint_engine.backend=nccl \
-    distillation.teacher_models.teacher_model.inference.checkpoint_engine.update_weights_bucket_megabytes=512 \
+    distillation.teacher_models.teacher_model.inference.checkpoint_engine.update_weights_bucket_megabytes=256 \
     +distillation.teacher_models.teacher_model.inference.checkpoint_engine.engine_kwargs.nccl.rebuild_group=false \
     \
     reward.num_workers=6 \
@@ -257,7 +270,7 @@ python3 -m verl.trainer.main_ppo \
     trainer.nnodes=1 \
     trainer.balance_batch=true \
     trainer.val_before_train=false \
-    trainer.test_freq=-1 \
+    trainer.test_freq=${EVAL_FREQ} \
     trainer.log_val_generations=0 \
     trainer.total_epochs=${TOTAL_EPOCHS} \
     trainer.save_freq=${SAVE_FREQ} \
@@ -266,4 +279,5 @@ python3 -m verl.trainer.main_ppo \
     trainer.project_name="${PROJECT_NAME}" \
     trainer.experiment_name="${EXPERIMENT_NAME}" \
     trainer.default_local_dir="${OUTPUT_DIR}" \
+    hydra.run.dir="${HYDRA_RUN_DIR}" \
     "$@" 2>&1 | tee "${LOG_FILE}"

@@ -1,0 +1,1 @@
+/mnt/shared/guoshaoxiong/OPSD/train_sequence_teacher_fixed.sh

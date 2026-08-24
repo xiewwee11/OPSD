@@ -42,6 +42,9 @@ class SamplingConfig(BaseConfig):
     top_p: float = 1.0
     do_sample: bool = True
     n: int = 1
+    # Optional per-request generation cap.  This lets validation use a longer
+    # answer budget without changing the training rollout response length.
+    max_tokens: Optional[int] = None
 
 
 @dataclass
