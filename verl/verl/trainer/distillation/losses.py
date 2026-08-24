@@ -112,95 +112,21 @@ def get_distillation_loss_settings(loss_name: str) -> DistillationLossSettings:
     return DISTILLATION_SETTINGS_REGISTRY[loss_name]
 
 
-def _get_continuation_advantages(
+def _get_policy_gradient_advantages(
     distillation_losses: torch.Tensor,
-    data: TensorDict,
-    response_mask: torch.Tensor,
+    loss_mode: str,
     loss_max_clamp: Optional[float] = None,
-) -> tuple[torch.Tensor, dict[str, Any]]:
-    """Apply detached continuation weights before optional reward clamping."""
+) -> torch.Tensor:
+    """Build detached token advantages for policy-gradient distillation."""
     advantages = -distillation_losses.detach()
-    weights = data.get("distillation_token_weights")
-    if weights is None:
-        if loss_max_clamp is not None:
-            advantages = advantages.clamp(min=-loss_max_clamp, max=loss_max_clamp)
-        return advantages, {}
+    if loss_mode == "k1":
+        # k1 = log(p_student) - log(p_teacher), so advantages are
+        # a = log(p_teacher) - log(p_student). Shape every token with lambda=1.
+        return advantages * torch.exp(-advantages.abs())
 
-    if weights.is_nested:
-        weights = weights.to_padded_tensor(1.0, output_size=tuple(distillation_losses.shape))
-    weights = weights.to(device=distillation_losses.device, dtype=distillation_losses.dtype)
-    if weights.shape != distillation_losses.shape:
-        raise ValueError(
-            "distillation_token_weights must be response-aligned, got "
-            f"weights={tuple(weights.shape)} and losses={tuple(distillation_losses.shape)}."
-        )
-    if not torch.isfinite(weights).all() or ((weights < 0) | (weights > 1)).any():
-        raise ValueError("distillation_token_weights must be finite and lie in [0, 1].")
-    advantages = weights.detach() * advantages
     if loss_max_clamp is not None:
         advantages = advantages.clamp(min=-loss_max_clamp, max=loss_max_clamp)
-
-    trigger_mask = data.get("continuation_trigger_mask")
-    stats = data.get("continuation_stats")
-    if trigger_mask is None or stats is None:
-        raise ValueError(
-            "Continuation weights require continuation_trigger_mask and continuation_stats in the training batch."
-        )
-    if trigger_mask.is_nested:
-        trigger_mask = trigger_mask.to_padded_tensor(False, output_size=tuple(response_mask.shape))
-    trigger_mask = trigger_mask.to(device=response_mask.device, dtype=torch.bool)
-    if trigger_mask.shape != response_mask.shape:
-        raise ValueError(
-            "continuation_trigger_mask must be response-aligned, got "
-            f"mask={tuple(trigger_mask.shape)} and response_mask={tuple(response_mask.shape)}."
-        )
-
-    from verl.experimental.teacher_loop.continuation import (
-        ALPHA_SUM,
-        BETA_SUM,
-        CONTINUATION_STATS_SIZE,
-        ELAPSED_SECONDS,
-        M_SUM,
-        VALID_COUNT,
-        WEIGHT_SUM,
-    )
-
-    if stats.is_nested:
-        # TransferQueue represents per-trajectory tensors as jagged tensors even
-        # when every row has the same fixed width. Validate before densifying so
-        # a truncated row cannot be silently padded into plausible statistics.
-        stat_rows = stats.unbind()
-        if any(row.ndim != 1 or row.numel() != CONTINUATION_STATS_SIZE for row in stat_rows):
-            row_shapes = [tuple(row.shape) for row in stat_rows]
-            raise ValueError(
-                f"nested continuation_stats rows must each have shape ({CONTINUATION_STATS_SIZE},), "
-                f"got {row_shapes}."
-            )
-        stats = torch.stack(stat_rows, dim=0)
-    stats = stats.to(device=distillation_losses.device, dtype=torch.float32)
-    if stats.ndim == 1:
-        stats = stats.unsqueeze(0)
-    if stats.ndim != 2 or stats.shape[1] != CONTINUATION_STATS_SIZE or not torch.isfinite(stats).all():
-        raise ValueError(
-            f"continuation_stats must be finite with shape [batch, {CONTINUATION_STATS_SIZE}], "
-            f"got {tuple(stats.shape)}."
-        )
-
-    valid_response_mask = response_mask.bool()
-    valid_token_count = valid_response_mask.sum().clamp_min(1)
-    trigger_count = (trigger_mask & valid_response_mask).sum()
-    valid_count = stats[:, VALID_COUNT].sum()
-    valid_denominator = valid_count.clamp_min(1.0)
-    metrics = {
-        "distillation/continuation_trigger_rate": (trigger_count.float() / valid_token_count).item(),
-        "distillation/continuation_valid_count": valid_count.item(),
-        "distillation/continuation_mean_m": (stats[:, M_SUM].sum() / valid_denominator).item(),
-        "distillation/continuation_alpha_mean": (stats[:, ALPHA_SUM].sum() / valid_denominator).item(),
-        "distillation/continuation_beta_mean": (stats[:, BETA_SUM].sum() / valid_denominator).item(),
-        "distillation/continuation_weight_mean": (stats[:, WEIGHT_SUM].sum() / valid_denominator).item(),
-        "distillation/continuation_elapsed_seconds": stats[:, ELAPSED_SECONDS].mean().item(),
-    }
-    return advantages, metrics
+    return advantages
 
 
 def compute_distillation_loss_range(
@@ -385,10 +311,9 @@ def distillation_loss(
         if old_log_prob.is_nested:
             old_log_prob = data["old_log_probs"].to_padded_tensor(0.0)
         rollout_is_weights = data.get("rollout_is_weights", None)
-        advantages, continuation_metrics = _get_continuation_advantages(
+        advantages = _get_policy_gradient_advantages(
             distillation_losses=distillation_losses,
-            data=data,
-            response_mask=response_mask,
+            loss_mode=loss_config.loss_mode,
             loss_max_clamp=loss_config.loss_max_clamp,
         )
         distillation_loss, pg_metrics = policy_loss_fn(
@@ -402,7 +327,6 @@ def distillation_loss(
         )
         pg_metrics = {f"distillation/{k[len('actor/') :]}": v for k, v in pg_metrics.items()}
         distillation_metrics.update(pg_metrics)
-        distillation_metrics.update(continuation_metrics)
     else:
         # Directly backpropagate distillation loss as a supervised loss, as in https://arxiv.org/abs/2306.13649.
         if loss_config.loss_max_clamp is not None:
