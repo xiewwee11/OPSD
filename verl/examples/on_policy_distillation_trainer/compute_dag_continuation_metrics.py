@@ -17,10 +17,12 @@
 The student first samples a response.  Both models then score every sampled
 token with the same probability conventions as k1 PG-OPD: student logits are
 divided by the rollout temperature, while teacher logits use temperature 1.
-At locally sharp increases in the unclamped absolute Student/Teacher log-prob
-gap, the teacher greedily branches from ``y_<t``.  The student subsequently
-teacher-forces the same branch.  The recorded ``token_k1`` remains the clamped
-PG signal, but clamping never affects continuation triggering.
+When the unclamped absolute Student/Teacher log-prob gap at ``y_t`` reaches
+the configured threshold, the continuation starts with that sampled Student
+token ``y_t``.  The Teacher then greedily generates the remaining continuation
+tokens from it, and the Student subsequently teacher-forces the same branch.
+The recorded ``token_k1`` remains the clamped PG signal, but clamping never
+affects continuation triggering.
 
 Teacher and student continuation work uses views of the KV cache produced by
 one full response forward pass per row.  This preserves the exact causal
@@ -34,6 +36,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import multiprocessing as mp
 import os
 import tempfile
@@ -419,8 +422,14 @@ def greedy_continuation_from_state(
     output_embeddings: Any,
     prefix_length: int,
     max_tokens: int,
+    forced_first_token_id: int | None = None,
 ) -> tuple[list[int], list[float]]:
-    """Greedily branch from a cached prefix and retain raw Teacher log-probs."""
+    """Branch from a cached prefix, optionally fixing its first token.
+
+    When ``forced_first_token_id`` is provided, it is included as the first
+    continuation token and all remaining tokens are greedily decoded by the
+    Teacher.  Its log-prob is still evaluated under the Teacher distribution.
+    """
     import torch
 
     if max_tokens <= 0:
@@ -441,7 +450,13 @@ def greedy_continuation_from_state(
                 output_embeddings.weight,
                 getattr(output_embeddings, "bias", None),
             ).float()
-            token_id = int(torch.argmax(logits).item())
+            token_id = (
+                int(forced_first_token_id)
+                if step == 0 and forced_first_token_id is not None
+                else int(torch.argmax(logits).item())
+            )
+            if token_id < 0 or token_id >= logits.shape[-1]:
+                raise ValueError(f"Continuation token ID {token_id} is outside the model vocabulary.")
             log_prob = float((logits[token_id] - torch.logsumexp(logits, dim=-1)).item())
             token_ids.append(token_id)
             log_probs.append(log_prob)
@@ -461,7 +476,9 @@ def greedy_continuation_fresh(
     tokenizer: Any,
     prefix_ids: list[int],
     max_tokens: int,
+    forced_first_token_id: int | None = None,
 ) -> tuple[list[int], list[float]]:
+    """Fresh-forward equivalent of :func:`greedy_continuation_from_state`."""
     hidden_states, cache, output_embeddings = full_cached_forward(model, prefix_ids)
     # The freshly-created cache is owned by this branch, so no forking is needed.
     import torch
@@ -478,7 +495,13 @@ def greedy_continuation_fresh(
                 output_embeddings.weight,
                 getattr(output_embeddings, "bias", None),
             ).float()
-            token_id = int(torch.argmax(logits).item())
+            token_id = (
+                int(forced_first_token_id)
+                if step == 0 and forced_first_token_id is not None
+                else int(torch.argmax(logits).item())
+            )
+            if token_id < 0 or token_id >= logits.shape[-1]:
+                raise ValueError(f"Continuation token ID {token_id} is outside the model vocabulary.")
             token_ids.append(token_id)
             log_probs.append(float((logits[token_id] - torch.logsumexp(logits, dim=-1)).item()))
             if token_id in eos_ids or step + 1 == max_tokens:
@@ -543,29 +566,17 @@ def score_continuation_from_state(
 def build_continuation_events(
     disagreement_signal: Sequence[float],
     generate_event: Callable[[int], dict[str, Any]],
-    window_size: int,
-    delta_threshold: float,
-    warmup_jump_threshold: float,
+    raw_disagreement_threshold: float,
 ) -> list[dict[str, Any]]:
-    """Scan eligible positions and generate events whose actual length drives skipping."""
-    if window_size <= 0:
-        raise ValueError(f"window_size must be positive, got {window_size}.")
+    """Trigger when raw disagreement reaches the threshold; skip each branch span."""
+    if raw_disagreement_threshold < 0:
+        raise ValueError(f"raw_disagreement_threshold must be non-negative, got {raw_disagreement_threshold}.")
     disagreement = [abs(float(value)) for value in disagreement_signal]
-    history: list[float] = []
     events: list[dict[str, Any]] = []
     token_index = 0
     while token_index < len(disagreement):
         value = disagreement[token_index]
-        if not history:
-            triggered = False
-        elif len(history) < window_size:
-            triggered = value - history[-1] >= warmup_jump_threshold
-        else:
-            local_mean = sum(history[-window_size:]) / window_size
-            triggered = value >= local_mean + delta_threshold
-
-        history.append(value)
-        if not triggered:
+        if value < raw_disagreement_threshold:
             token_index += 1
             continue
 
@@ -594,6 +605,16 @@ def compute_raw_disagreement(
         abs(float(student_log_prob) - float(teacher_log_prob))
         for student_log_prob, teacher_log_prob in zip(student_log_probs, teacher_log_probs, strict=True)
     ]
+
+
+def perplexity_from_log_probs(log_probs: Sequence[float]) -> float:
+    """Return token-level perplexity from log-probabilities."""
+    if not log_probs:
+        raise ValueError("Cannot compute perplexity from an empty log-prob sequence.")
+    values = [float(log_prob) for log_prob in log_probs]
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("Perplexity requires finite log-probabilities.")
+    return math.exp(-math.fsum(values) / len(values))
 
 
 def _validate_scoring_tokenizer(data: pd.DataFrame, tokenizer: Any) -> None:
@@ -814,6 +835,7 @@ def run_teacher_scoring_and_continuation(
                     output_embeddings,
                     teacher_prefix_length,
                     max_tokens,
+                    forced_first_token_id=response_ids[trigger_index],
                 )
             except UnsupportedCacheError as error:
                 if not fallback_warned:
@@ -827,9 +849,11 @@ def run_teacher_scoring_and_continuation(
                     tokenizer,
                     teacher_prompt_ids + response_ids[:trigger_index],
                     max_tokens,
+                    forced_first_token_id=response_ids[trigger_index],
                 )
             return {
                 "trigger_index": trigger_index,
+                "trigger_raw_disagreement": disagreement[trigger_index],
                 "teacher_continuation_token_ids": continuation_ids,
                 "teacher_continuation_tokens": tokenizer.convert_ids_to_tokens(continuation_ids),
                 "teacher_log_probs_on_teacher_continuation": continuation_log_probs,
@@ -838,9 +862,7 @@ def run_teacher_scoring_and_continuation(
         events = build_continuation_events(
             disagreement,
             generate_event,
-            args.trigger_window_size,
-            args.trigger_delta_threshold,
-            args.warmup_token_jump_threshold,
+            args.trigger_raw_disagreement_threshold,
         )
         teacher_scores_column.append(teacher_scores)
         token_k1_column.append(token_k1)
@@ -911,6 +933,9 @@ def run_student_continuation_scoring(
                     args.selected_logit_chunk_size,
                 ).tolist()
             event["student_log_probs_on_teacher_continuation"] = student_scores
+            event["student_perplexity_on_teacher_continuation_after_trigger"] = (
+                perplexity_from_log_probs(student_scores[1:]) if len(student_scores) > 1 else None
+            )
             lengths = {
                 len(event["teacher_continuation_token_ids"]),
                 len(event["teacher_continuation_tokens"]),
@@ -994,10 +1019,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--log-prob-min-clamp", type=float, default=-10.0)
     parser.add_argument("--selected-logit-chunk-size", type=int, default=256)
-    parser.add_argument("--trigger-window-size", type=int, default=4)
-    parser.add_argument("--trigger-delta-threshold", type=float, default=2.0)
-    parser.add_argument("--warmup-token-jump-threshold", type=float, default=3.0)
-    parser.add_argument("--continuation-max-tokens", type=int, default=8)
+    parser.add_argument(
+        "--trigger-raw-disagreement-threshold",
+        type=float,
+        default=2.0,
+        help="Trigger when abs(Student log-prob - Teacher log-prob) reaches this unclamped threshold.",
+    )
+    parser.add_argument(
+        "--continuation-max-tokens",
+        type=int,
+        default=8,
+        help="Total continuation length: the trigger token plus Teacher-greedy tokens after it.",
+    )
     parser.add_argument("--attn-implementation", default="sdpa")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--dtype", default="bfloat16")
@@ -1016,7 +1049,6 @@ def _validate_args(args: argparse.Namespace) -> None:
         "max_model_len",
         "max_response_tokens",
         "selected_logit_chunk_size",
-        "trigger_window_size",
         "continuation_max_tokens",
         "num_gpus",
         "max_num_seqs",
@@ -1032,8 +1064,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError(f"--temperature must be positive, got {args.temperature}.")
     if not 0 < args.top_p <= 1:
         raise ValueError(f"--top-p must be in (0, 1], got {args.top_p}.")
-    if args.trigger_delta_threshold < 0 or args.warmup_token_jump_threshold < 0:
-        raise ValueError("Trigger thresholds must be non-negative.")
+    if args.trigger_raw_disagreement_threshold < 0:
+        raise ValueError("--trigger-raw-disagreement-threshold must be non-negative.")
     if not 0 < args.student_gpu_memory_utilization <= 1:
         raise ValueError("--student-gpu-memory-utilization must be in (0, 1].")
     if args.num_gpus > 1 and args.student_tensor_parallel_size != 1:
