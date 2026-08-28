@@ -74,7 +74,7 @@ fi
 # Allows better dynamic packing on 80G H100.
 PPO_MAX_TOKEN_LEN_PER_GPU="${PPO_MAX_TOKEN_LEN_PER_GPU:-32768}"
 
-ACTOR_LR="${ACTOR_LR:-3e-6}"
+ACTOR_LR="${ACTOR_LR:-5e-6}"
 TOTAL_EPOCHS="${TOTAL_EPOCHS:-6}"
 
 # Actor loss = task-reward PG loss + this coefficient times sampled-token
