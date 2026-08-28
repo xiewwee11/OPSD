@@ -100,11 +100,23 @@ class DistillationLossConfig(BaseConfig):
         Whether to include task rewards alongside distillation loss.
     distillation_loss_coef (float):
         Coefficient for distillation loss when combined with task rewards.
+    loss_agg_mode (str):
+        Aggregation mode for distillation loss. This is independent of the actor
+        policy-loss aggregation because distillation supervises token decisions.
     loss_max_clamp (float, optional):
         Maximum value to clamp distillation loss. If None, no clamping is applied.
     log_prob_min_clamp (float, optional):
         Minimum value to clamp log probabilities for stability, e.g., log q - log p where p or q are
         very close to zero. If None, no clamping is applied.
+    renormalize_topk (bool):
+        Whether to renormalize both distributions on the teacher-selected top-k
+        support before computing forward KL. This matches OPSD's ``top_k_loss``
+        objective and is only consumed by ``loss_mode='forward_kl_topk'``.
+    teacher_logprob_temperature (float):
+        Temperature applied to teacher prompt log probabilities before top-k
+        renormalization. vLLM prompt scoring always returns temperature-1
+        log probabilities, so set this to the student's rollout temperature to
+        reproduce OPSD's shared loss/sampling temperature.
     use_policy_gradient (bool):
         Whether to incorporate distillation loss as a reward, as done
         by https://thinkingmachines.ai/blog/on-policy-distillation/. Recommended to use loss_mode=k1.
@@ -127,9 +139,16 @@ class DistillationLossConfig(BaseConfig):
     kl_temperature: float = 1.0
     use_task_rewards: bool = True
     distillation_loss_coef: float = 1.0
+    loss_agg_mode: str = "token-mean"
     loss_max_clamp: Optional[float] = 10.0
     log_prob_min_clamp: Optional[float] = -10.0
     token_mask: DistillationTokenMaskConfig = field(default_factory=DistillationTokenMaskConfig)
+
+    # OPSD top-k loss: select the teacher's support, then normalize both
+    # distributions within that support. Defaults off for backward compatibility
+    # with verl's historical truncated-forward-KL behavior.
+    renormalize_topk: bool = False
+    teacher_logprob_temperature: float = 1.0
 
     # Chunked top-K log-probs (opt-in, avoids [B, T, V] log_softmax buffer
     # at long context). Only consumed by ``loss_mode='forward_kl_topk'``.
@@ -171,6 +190,15 @@ class DistillationLossConfig(BaseConfig):
                 f"but got {self.policy_loss_mode}."
             )
 
+        valid_loss_agg_modes = [
+            "token-mean",
+            "seq-mean-token-sum",
+            "seq-mean-token-mean",
+            "seq-mean-token-sum-norm",
+        ]
+        if self.loss_agg_mode not in valid_loss_agg_modes:
+            raise ValueError(f"Invalid distillation loss_agg_mode: {self.loss_agg_mode}")
+
         if self.use_policy_gradient and self.loss_mode == "forward_kl_topk":
             print(
                 "WARNING: forward_kl_topk is most effective as a supervised distillation loss "
@@ -198,6 +226,13 @@ class DistillationLossConfig(BaseConfig):
             )
         if self.kl_temperature <= 0:
             raise ValueError(f"kl_temperature must be positive, but got {self.kl_temperature}.")
+        if self.teacher_logprob_temperature <= 0:
+            raise ValueError(
+                "teacher_logprob_temperature must be positive, but got "
+                f"{self.teacher_logprob_temperature}."
+            )
+        if self.renormalize_topk and self.loss_mode != "forward_kl_topk":
+            raise ValueError("renormalize_topk is only supported with loss_mode='forward_kl_topk'.")
         if self.loss_settings.use_student_topk and self.use_policy_gradient:
             raise ValueError("reverse_kl_topk must use direct distillation (use_policy_gradient=False).")
         if self.loss_settings.use_student_topk and self.use_task_rewards:
@@ -216,23 +251,45 @@ class DistillationLossConfig(BaseConfig):
 class DistillationContinuationConfig(BaseConfig):
     """Online teacher-continuation weighting for sampled-token PG-OPD.
 
+    ``max_tokens`` counts the shared Student trigger token plus at most
+    ``max_tokens - 1`` Teacher-generated continuation tokens.
+    ``weight_peak_nll`` is the NLL at which ``L * exp(-L / weight_peak_nll)``
+    reaches its maximum.
+
     ``max_in_flight`` is enforced per AgentLoopWorker and per independent
     Student/Teacher vLLM client. When both roles use the same client they share
     one limit.
+
+    ``prompt_score_max_retries`` retries only prompt-scoring requests whose
+    training-consumed log probabilities contain NaN or infinity.
     """
 
     enabled: bool = False
-    trigger_threshold: float = 3.0
+    trigger_threshold: float = 2.0
     max_tokens: int = 8
+    weight_peak_nll: float = 2.5
     max_in_flight: int = 32
+    prompt_score_max_retries: int = 1
 
     def __post_init__(self):
         if not math.isfinite(self.trigger_threshold) or self.trigger_threshold < 0:
             raise ValueError("continuation.trigger_threshold must be a finite non-negative number.")
         if isinstance(self.max_tokens, bool) or not isinstance(self.max_tokens, int) or self.max_tokens < 2:
             raise ValueError("continuation.max_tokens must be an integer of at least 2.")
+        if (
+            isinstance(self.weight_peak_nll, bool)
+            or not math.isfinite(self.weight_peak_nll)
+            or self.weight_peak_nll <= 0
+        ):
+            raise ValueError("continuation.weight_peak_nll must be a finite positive number.")
         if isinstance(self.max_in_flight, bool) or not isinstance(self.max_in_flight, int) or self.max_in_flight <= 0:
             raise ValueError("continuation.max_in_flight must be a positive integer.")
+        if (
+            isinstance(self.prompt_score_max_retries, bool)
+            or not isinstance(self.prompt_score_max_retries, int)
+            or self.prompt_score_max_retries < 0
+        ):
+            raise ValueError("continuation.prompt_score_max_retries must be a non-negative integer.")
 
 
 @dataclass
@@ -363,6 +420,9 @@ class DistillationConfig(BaseConfig):
         Number of completed epochs between Student-to-Teacher updates when
         ``teacher_update_mode='epoch'``. Must be a positive integer and remains 1
         by default to preserve the once-per-epoch behavior.
+    teacher_update_lr_multiplier (float):
+        Student learning-rate multiplier applied after each successful epoch
+        Teacher refresh. It must be in ``(0, 1]`` and remains 1 by default.
 
     NOTE: The `teacher_model` entry is in the `teacher_models` dict by default.
     Since it is popped when other teacher entries are added, using `teacher_model` as
@@ -396,6 +456,7 @@ class DistillationConfig(BaseConfig):
     sync_teacher_weights: bool = False
     teacher_update_mode: str = "fixed"
     teacher_update_interval_epochs: int = 1
+    teacher_update_lr_multiplier: float = 1.0
     continuation: DistillationContinuationConfig = field(default_factory=DistillationContinuationConfig)
 
     def __post_init__(self):
@@ -414,6 +475,17 @@ class DistillationConfig(BaseConfig):
         if self.teacher_update_mode != "epoch" and self.teacher_update_interval_epochs != 1:
             raise ValueError(
                 "teacher_update_interval_epochs may be greater than 1 only in teacher_update_mode='epoch'."
+            )
+        if (
+            isinstance(self.teacher_update_lr_multiplier, bool)
+            or not isinstance(self.teacher_update_lr_multiplier, (int, float))
+            or not math.isfinite(self.teacher_update_lr_multiplier)
+            or not 0 < self.teacher_update_lr_multiplier <= 1
+        ):
+            raise ValueError("teacher_update_lr_multiplier must be a finite number in (0, 1].")
+        if self.teacher_update_mode != "epoch" and self.teacher_update_lr_multiplier != 1:
+            raise ValueError(
+                "teacher_update_lr_multiplier may differ from 1 only in teacher_update_mode='epoch'."
             )
         if self.sync_teacher_weights and self.teacher_update_mode != "fixed":
             raise ValueError(

@@ -294,6 +294,11 @@ def compute_forward_kl_topk(
 
     # 2. compute token-wise KL divergence across tp groups
     distillation_loss_config: DistillationLossConfig = config.distillation_loss
+    if getattr(distillation_loss_config, "renormalize_topk", False):
+        raise NotImplementedError(
+            "OPSD-style renormalize_topk currently supports FSDP/VeOmni actors only; "
+            "the vocab-parallel Megatron kernel implements truncated forward KL."
+        )
     distillation_losses, student_mass, teacher_mass, overlap_count, overlap_token_advantage = (
         _VocabParallelKLDivergence.apply(
             student_logits,

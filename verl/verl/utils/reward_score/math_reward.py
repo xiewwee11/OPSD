@@ -13,19 +13,320 @@
 # limitations under the License.
 # Adapted from https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/tasks/hendrycks_math/utils.py
 
+import ast
+import re
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 
-def compute_score(solution_str, ground_truth) -> float:
-    retval = 0.0
+
+_ANSWER_SEPARATOR = "\x1f"
+_FINAL_ANSWER_RE = re.compile(
+    r"(?:final\s+answer|the\s+answer|answer)(?:\s+is)?\s*[:：]?\s*(.*)$",
+    flags=re.IGNORECASE,
+)
+_CONCLUSION_RE = re.compile(r"(?:therefore|thus|hence|答案)", flags=re.IGNORECASE)
+_UNCERTAIN_ANSWER_RE = re.compile(
+    r"\b(?:maybe|perhaps|possibly|probably|guess|i\s+think|might\s+be|could\s+be)\b"
+    r"|(?:可能|也许|或许|猜测|不确定)",
+    flags=re.IGNORECASE,
+)
+_ALLOWED_CONCLUSION_PREFIX_WORDS = {"so", "therefore", "thus", "hence"}
+_FINISH_REASON_UNSET = object()
+
+
+def compute_score(solution_str, ground_truth, finish_reason=_FINISH_REASON_UNSET) -> float:
+    r"""Judge the final answer without scanning arbitrary intermediate reasoning.
+
+    The primary answer is the last ``\boxed{}``/``\fbox{}`` expression.  If no
+    box exists, only the final three non-empty lines are considered, and a
+    conclusion marker such as ``Final answer`` or ``Therefore`` is required.
+
+    Besides the historical MATH string normalization, the judge accepts exact
+    decimal equivalents (for example, ``14.0`` and ``14``), harmless assignment
+    prefixes (``a=1 or a=2``), and equivalent unordered multi-value formatting
+    (comma versus ``and``/``or``).  It still rejects incomplete answer sets and
+    earlier correct boxes followed by a wrong final box.
+
+    When ``finish_reason`` is supplied by a rollout, only a normal ``stop``
+    containing a complete final box is eligible for reward. Direct/offline
+    calls that omit it retain the conservative unboxed-tail fallback.
+    """
     try:
-        string_in_last_boxed = last_boxed_only_string(solution_str)
-        if string_in_last_boxed is not None:
-            answer = remove_boxed(string_in_last_boxed)
-            if is_equiv(answer, ground_truth):
-                retval = 1.0
+        if solution_str is None or ground_truth is None:
+            return 0.0
+        is_rollout = finish_reason is not _FINISH_REASON_UNSET
+        if is_rollout and finish_reason != "stop":
+            return 0.0
+
+        solution_str = str(solution_str)
+        answer = extract_final_answer(solution_str, require_boxed=is_rollout)
+        if answer is None:
+            return 0.0
+
+        ground_truth = normalize_ground_truth(_clean_candidate(str(ground_truth)))
+        ground_truth = _clean_candidate(ground_truth)
+        if answers_equivalent(answer, ground_truth):
+            return 1.0
+
+        rhs = _safe_single_rhs(answer, ground_truth)
+        if rhs is not None and answers_equivalent(rhs, ground_truth):
+            return 1.0
+
+        if _unordered_multi_value_equivalent(answer, ground_truth):
+            return 1.0
     except Exception as e:
         print(e)
 
-    return retval
+    return 0.0
+
+
+def _boxed_items(text):
+    """Return balanced braced boxes as ``(start, end, content)`` tuples."""
+    found = []
+    for token in ("\\boxed{", "\\fbox{"):
+        position = 0
+        while True:
+            start = text.find(token, position)
+            if start < 0:
+                break
+
+            left_brace = start + len(token) - 1
+            depth = 0
+            for end in range(left_brace, len(text)):
+                if text[end] == "{":
+                    depth += 1
+                elif text[end] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        found.append((start, end + 1, text[left_brace + 1 : end].strip()))
+                        position = end + 1
+                        break
+            else:
+                position = start + len(token)
+
+    return sorted(found)
+
+
+def normalize_ground_truth(ground_truth):
+    """Remove one outer box only when it encloses the complete ground truth."""
+    text = ground_truth.strip()
+    boxes = _boxed_items(text)
+    if len(boxes) == 1 and boxes[0][0] == 0 and boxes[0][1] == len(text):
+        return boxes[0][2]
+    return text
+
+
+def _clean_candidate(candidate):
+    candidate = candidate.strip().strip("$").strip()
+    if candidate.startswith("\\(") and candidate.endswith("\\)"):
+        candidate = candidate[2:-2].strip()
+    return re.sub(r"[\s。.,，;；]+$", "", candidate)
+
+
+def _has_explicit_conclusion_prefix(line, marker_start):
+    """Reject prose before a tail marker unless it is a conclusion connective."""
+    prefix_words = re.findall(r"[A-Za-z]+", line[:marker_start].lower())
+    return all(word in _ALLOWED_CONCLUSION_PREFIX_WORDS for word in prefix_words)
+
+
+def extract_final_answer(solution_str, require_boxed=False):
+    """Extract the final boxed answer or a conservative unboxed tail answer."""
+    last_box_marker = max(solution_str.rfind("\\boxed"), solution_str.rfind("\\fbox"))
+    boxes = _boxed_items(solution_str)
+    if last_box_marker >= 0:
+        # The latest box occurrence is authoritative. In particular, do not
+        # fall back to an earlier complete box when generation ends in an
+        # unclosed ``\boxed{`` after repeating the answer until truncation.
+        for start, _, content in reversed(boxes):
+            if start == last_box_marker:
+                return _clean_candidate(content) or None
+
+        # Preserve support for the historical unbraced ``\boxed answer`` form
+        # only for offline compatibility. Rollout reward requires balanced
+        # braces around the submitted answer.
+        if not require_boxed and solution_str.startswith("\\boxed ", last_box_marker):
+            old_style_box = last_boxed_only_string(solution_str)
+            if old_style_box is not None:
+                return _clean_candidate(remove_boxed(old_style_box)) or None
+        return None
+
+    if require_boxed:
+        return None
+
+    lines = [line.strip() for line in solution_str.splitlines() if line.strip()]
+    tail = lines[-3:]
+    for index in range(len(tail) - 1, -1, -1):
+        line = tail[index]
+        if _UNCERTAIN_ANSWER_RE.search(line):
+            continue
+
+        match = _FINAL_ANSWER_RE.search(line)
+        if match and _has_explicit_conclusion_prefix(line, match.start()):
+            candidate = _clean_candidate(match.group(1))
+            if candidate:
+                return candidate
+            if index + 1 < len(tail):
+                next_line = tail[index + 1]
+                candidate = _clean_candidate(next_line)
+                if candidate and _UNCERTAIN_ANSWER_RE.search(next_line) is None:
+                    return candidate
+        conclusion = _CONCLUSION_RE.search(line)
+        if conclusion and _has_explicit_conclusion_prefix(line, conclusion.start()):
+            return _clean_candidate(line)
+
+    return None
+
+
+def _numeric_equal(answer, ground_truth):
+    number = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
+    if re.fullmatch(number, answer.strip()) is None or re.fullmatch(number, ground_truth.strip()) is None:
+        return False
+    try:
+        return Decimal(answer.strip()) == Decimal(ground_truth.strip())
+    except InvalidOperation:
+        return False
+
+
+def answers_equivalent(answer, ground_truth):
+    return is_equiv(answer, ground_truth) or _numeric_equal(answer, ground_truth)
+
+
+def _top_level_equal_parts(text):
+    depth = 0
+    cuts = []
+    for index, char in enumerate(text):
+        if char in "{[(":
+            depth += 1
+        elif char in "}])":
+            depth = max(0, depth - 1)
+        elif char == "=" and depth == 0:
+            cuts.append(index)
+
+    if not cuts:
+        return [text]
+
+    parts = []
+    start = 0
+    for cut in cuts:
+        parts.append(_clean_candidate(text[start:cut]))
+        start = cut + 1
+    parts.append(_clean_candidate(text[start:]))
+    return parts
+
+
+def _safe_numeric_expression(expression):
+    """Evaluate a small arithmetic-only expression without using ``eval``."""
+    if len(expression) > 80 or re.fullmatch(r"[\d\s.+\-*/()]+", expression) is None:
+        raise ValueError("not a small numeric expression")
+
+    tree = ast.parse(expression, mode="eval")
+
+    def visit(node):
+        if isinstance(node, ast.Expression):
+            return visit(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return Fraction(str(node.value))
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            value = visit(node.operand)
+            return value if isinstance(node.op, ast.UAdd) else -value
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+            left = visit(node.left)
+            right = visit(node.right)
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            return left / right
+        raise ValueError("unsupported numeric expression")
+
+    return visit(tree)
+
+
+def _ground_truth_is_value(ground_truth):
+    return re.search(r"=|<|>|\\(?:le|ge|in)\b|\\begin\{cases\}", ground_truth) is None
+
+
+def _safe_single_rhs(answer, ground_truth):
+    """Strip one assignment prefix while rejecting a false numeric equality."""
+    if not _ground_truth_is_value(ground_truth):
+        return None
+
+    parts = _top_level_equal_parts(answer)
+    if len(parts) < 2:
+        return None
+
+    lhs, rhs = parts[-2], parts[-1]
+    if re.search(r"[A-Za-z]", lhs):
+        return rhs
+
+    try:
+        if _safe_numeric_expression(lhs) == _safe_numeric_expression(rhs):
+            return rhs
+    except (SyntaxError, ValueError, ZeroDivisionError):
+        pass
+    return None
+
+
+def _split_answer_items(answer):
+    answer = re.sub(
+        r"\\(?:text|mathrm)\s*\{\s*(?:or|and)\s*\}",
+        _ANSWER_SEPARATOR,
+        answer,
+        flags=re.IGNORECASE,
+    )
+    answer = re.sub(
+        r"(?<![A-Za-z])(?:or|and)(?![A-Za-z])",
+        _ANSWER_SEPARATOR,
+        answer,
+        flags=re.IGNORECASE,
+    )
+    answer = answer.replace("\\quad", " ").replace("\\;", " ")
+
+    items = []
+    start = 0
+    depth = 0
+    for index, char in enumerate(answer):
+        if char in "{[(":
+            depth += 1
+        elif char in "}])":
+            depth = max(0, depth - 1)
+        elif depth == 0 and (char == _ANSWER_SEPARATOR or char in ",，"):
+            item = _clean_candidate(answer[start:index])
+            if item:
+                items.append(item)
+            start = index + 1
+
+    item = _clean_candidate(answer[start:])
+    if item:
+        items.append(item)
+    return items
+
+
+def _strip_assignment_prefix(answer_item):
+    parts = _top_level_equal_parts(answer_item)
+    return parts[-1] if len(parts) > 1 else answer_item
+
+
+def _unordered_multi_value_equivalent(answer, ground_truth):
+    if "=" in ground_truth:
+        return False
+
+    answer_items = [_strip_assignment_prefix(item) for item in _split_answer_items(answer)]
+    ground_truth_items = _split_answer_items(ground_truth)
+    if len(answer_items) < 2 or len(answer_items) != len(ground_truth_items):
+        return False
+
+    used_ground_truth_items = set()
+    for answer_item in answer_items:
+        for index, ground_truth_item in enumerate(ground_truth_items):
+            if index not in used_ground_truth_items and answers_equivalent(answer_item, ground_truth_item):
+                used_ground_truth_items.add(index)
+                break
+        else:
+            return False
+    return True
 
 
 # string normalization from https://github.com/EleutherAI/lm-evaluation-harness/blob/master/lm_eval/tasks/hendrycks_math.py

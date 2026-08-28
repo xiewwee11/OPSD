@@ -171,6 +171,11 @@ class SingleTurnAgentLoop(AgentLoopBase):
             extra_fields=output.extra_fields,
         )
 
+        # ``extra_fields`` is forwarded to the reward manager as
+        # ``tool_extra_fields``. Preserve the final termination reason there so
+        # rewards do not need to infer truncation from response token counts.
+        agent_output.extra_fields["rollout_finish_reason"] = output.stop_reason
+
         # Keep the schema consistent with tool_agent_loop.
         agent_output.extra_fields.update(
             {"turn_scores": [], "tool_rewards": []}

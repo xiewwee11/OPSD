@@ -146,6 +146,22 @@ def compute_forward_kl_topk(
     if loss_config.log_prob_min_clamp is not None:
         student_topk_log_probs = student_topk_log_probs.clamp_min(loss_config.log_prob_min_clamp)
         teacher_topk_log_probs = teacher_topk_log_probs.clamp_min(loss_config.log_prob_min_clamp)
+
+    # OPSD's optional top-k loss is not a truncated full-vocabulary KL. It
+    # gathers the teacher-selected support and applies log_softmax again to
+    # both sides. Teacher prompt_logprobs come from vLLM at temperature 1.0;
+    # dividing them before normalization exactly recovers softmax(z / T) on
+    # the selected support. Student logits have already been divided by the
+    # rollout temperature in the FSDP engine's prepare_model_outputs path.
+    if getattr(loss_config, "renormalize_topk", False):
+        teacher_temperature = getattr(loss_config, "teacher_logprob_temperature", 1.0)
+        teacher_topk_log_probs = teacher_topk_log_probs / teacher_temperature
+        student_topk_log_probs = student_topk_log_probs - torch.logsumexp(
+            student_topk_log_probs, dim=-1, keepdim=True
+        )
+        teacher_topk_log_probs = teacher_topk_log_probs - torch.logsumexp(
+            teacher_topk_log_probs, dim=-1, keepdim=True
+        )
     distillation_losses = kl_divergence(log_q=student_topk_log_probs, log_p=teacher_topk_log_probs)
 
     # Diagnostics for tracking teacher/student top-k overlap in OPD, following

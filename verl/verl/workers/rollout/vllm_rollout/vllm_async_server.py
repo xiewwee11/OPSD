@@ -769,14 +769,13 @@ class vLLMHttpServer:
         if self.config.enable_rollout_routing_replay:
             routed_experts = final_res.outputs[0].routed_experts
 
-        # Determine stop reason from finish_reason
+        # Preserve the backend finish reason so downstream reward functions can
+        # distinguish a normal stop from generation that hit the length limit.
         finish_reason = final_res.outputs[0].finish_reason
         if finish_reason == "abort":
             stop_reason = "aborted"
-        elif finish_reason in ("stop", "length"):
-            stop_reason = "completed"
         else:
-            stop_reason = finish_reason  # for more stop reason in the future
+            stop_reason = finish_reason
 
         num_preempted = None
 

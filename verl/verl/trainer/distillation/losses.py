@@ -134,8 +134,8 @@ def _get_continuation_advantages(
             "distillation_token_weights must be response-aligned, got "
             f"weights={tuple(weights.shape)} and losses={tuple(distillation_losses.shape)}."
         )
-    if not torch.isfinite(weights).all() or ((weights < 0) | (weights > 1)).any():
-        raise ValueError("distillation_token_weights must be finite and lie in [0, 1].")
+    if not torch.isfinite(weights).all() or (weights < 0).any():
+        raise ValueError("distillation_token_weights must be finite and non-negative.")
     advantages = weights.detach() * advantages
     if loss_max_clamp is not None:
         advantages = advantages.clamp(min=-loss_max_clamp, max=loss_max_clamp)
@@ -156,11 +156,10 @@ def _get_continuation_advantages(
         )
 
     from verl.experimental.teacher_loop.continuation import (
-        ALPHA_SUM,
-        BETA_SUM,
         CONTINUATION_STATS_SIZE,
         ELAPSED_SECONDS,
         M_SUM,
+        NLL_SUM,
         VALID_COUNT,
         WEIGHT_SUM,
     )
@@ -195,8 +194,7 @@ def _get_continuation_advantages(
         "distillation/continuation_trigger_rate": (trigger_count.float() / valid_token_count).item(),
         "distillation/continuation_valid_count": valid_count.item(),
         "distillation/continuation_mean_m": (stats[:, M_SUM].sum() / valid_denominator).item(),
-        "distillation/continuation_alpha_mean": (stats[:, ALPHA_SUM].sum() / valid_denominator).item(),
-        "distillation/continuation_beta_mean": (stats[:, BETA_SUM].sum() / valid_denominator).item(),
+        "distillation/continuation_nll_mean": (stats[:, NLL_SUM].sum() / valid_denominator).item(),
         "distillation/continuation_weight_mean": (stats[:, WEIGHT_SUM].sum() / valid_denominator).item(),
         "distillation/continuation_elapsed_seconds": stats[:, ELAPSED_SECONDS].mean().item(),
     }
@@ -352,7 +350,7 @@ def distillation_loss(
         data=data,
     )
     response_mask = data["response_mask"]
-    loss_agg_mode = config.loss_agg_mode
+    loss_agg_mode = loss_config.loss_agg_mode
 
     distillation_metrics.update(
         compute_distillation_loss_range(distillation_losses=distillation_losses, response_mask=response_mask)

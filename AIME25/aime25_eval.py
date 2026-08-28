@@ -65,6 +65,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-tokens", type=int, default=16384)
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--top-k", type=int, default=-1)
+    parser.add_argument("--min-p", type=float, default=0.0)
+    parser.add_argument(
+        "--thinking", choices=("default", "on", "off"), default="default",
+        help=("Set Qwen3 chat-template thinking mode per request; default leaves "
+              "the model template behavior unchanged."),
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n", type=int, default=1, help="Samples per problem (for pass@k).")
     parser.add_argument(
@@ -171,8 +178,10 @@ def normalise_dataset(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def build_messages(question: str, system_prompt: str, user_template: str) -> list[dict[str, str]]:
     try:
         user_prompt = user_template.format(question=question)
-    except (KeyError, ValueError) as exc:
-        raise ValueError("--user-template must contain a valid {question} placeholder") from exc
+    except (IndexError, KeyError, ValueError) as exc:
+        raise ValueError(
+            "--user-template must use {question}; escape literal braces as {{ and }}"
+        ) from exc
     messages: list[dict[str, str]] = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
@@ -230,9 +239,15 @@ def request_one(item: dict[str, Any], sample_id: int, args: argparse.Namespace) 
         "max_tokens": args.max_tokens,
         "temperature": args.temperature,
         "top_p": args.top_p,
+        "top_k": args.top_k,
+        "min_p": args.min_p,
         "seed": args.seed + sample_id,
         "n": 1,
     }
+    if args.thinking != "default":
+        payload["chat_template_kwargs"] = {
+            "enable_thinking": args.thinking == "on",
+        }
     started = time.perf_counter()
     last_error = "unknown error"
     for attempt in range(args.retries + 1):
@@ -289,6 +304,8 @@ def read_latest_generations(path: Path) -> dict[tuple[str, int], dict[str, Any]]
 def generate(args: argparse.Namespace, dataset: list[dict[str, Any]], output: Path) -> None:
     if args.concurrency < 1 or args.n < 1 or args.retries < 0:
         raise ValueError("--concurrency and --n must be >= 1; --retries must be >= 0")
+    # Validate formatting once before creating hundreds of worker futures.
+    build_messages(dataset[0]["question"], args.system_prompt, args.user_template)
     existing = {} if args.overwrite else read_latest_generations(output)
     jobs = [
         (item, sample_id)
@@ -456,13 +473,25 @@ def score(args: argparse.Namespace, dataset: list[dict[str, Any]], generations: 
                 scored_samples.append(result)
                 handle.write(json.dumps(result, ensure_ascii=False) + "\n")
             problem_correct = any(row["is_correct"] for row in scored_samples)
-            problem_rows.append({"id": item["id"], "is_correct": problem_correct,
-                                 "samples": scored_samples})
+            correct_count = sum(row["is_correct"] for row in scored_samples)
+            problem_rows.append({
+                "id": item["id"],
+                "is_correct": problem_correct,
+                "correct_count": correct_count,
+                "sample_count": len(scored_samples),
+                "samples": scored_samples,
+            })
 
     total = len(dataset)
     correct_problems = sum(row["is_correct"] for row in problem_rows)
-    first_samples = [row["samples"][0] for row in problem_rows]
-    pass_at_1 = sum(row["is_correct"] for row in first_samples) / total if total else 0.0
+    # Unbiased pass@1 estimate from n samples per problem:
+    #   1 - C(n - c, 1) / C(n, 1) = c / n.
+    # Missing/error samples are already included in scored_samples as incorrect,
+    # so every problem retains the requested denominator n.
+    pass_at_1 = (
+        sum(row["correct_count"] / row["sample_count"] for row in problem_rows) / total
+        if total else 0.0
+    )
     pass_at_k = (
         sum(any(sample["is_correct"] for sample in row["samples"][:pass_k])
             for row in problem_rows) / total
@@ -476,6 +505,7 @@ def score(args: argparse.Namespace, dataset: list[dict[str, Any]], generations: 
         "correct_problems": correct_problems,
         "accuracy": correct_problems / total if total else 0.0,
         "pass_at_1": pass_at_1,
+        "pass_at_1_definition": "mean_i(correct_samples_i / num_samples_i)",
         "pass_k": pass_k,
         "pass_at_k": pass_at_k,
         f"pass_at_{pass_k}": pass_at_k,
@@ -484,6 +514,9 @@ def score(args: argparse.Namespace, dataset: list[dict[str, Any]], generations: 
         "generation": {
             "temperature": args.temperature,
             "top_p": args.top_p,
+            "top_k": args.top_k,
+            "min_p": args.min_p,
+            "thinking": args.thinking,
             "max_tokens": args.max_tokens,
             "seed": args.seed,
         },

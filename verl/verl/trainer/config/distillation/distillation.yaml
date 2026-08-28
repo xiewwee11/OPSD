@@ -24,13 +24,18 @@ teacher_update_mode: fixed
 # Number of complete epochs between Student-to-Teacher updates in epoch mode.
 teacher_update_interval_epochs: 1
 
+# Student learning-rate multiplier applied after each successful epoch Teacher update.
+teacher_update_lr_multiplier: 1.0
+
 # Optional online teacher-continuation weighting for sampled-token PG-OPD.
 continuation:
   _target_: verl.workers.config.DistillationContinuationConfig
   enabled: false
-  trigger_threshold: 3.0
+  trigger_threshold: 2.0
   max_tokens: 8
+  weight_peak_nll: 2.5
   max_in_flight: 32
+  prompt_score_max_retries: 1
 
 # distillation loss config
 distillation_loss:
@@ -56,11 +61,28 @@ distillation_loss:
   # The coef of the distillation loss when use_task_rewards is true
   distillation_loss_coef: 1.0
 
+  # Aggregate teacher supervision over valid response tokens independently of actor policy loss.
+  loss_agg_mode: token-mean
+
   # Optional max clamp value for distillation loss. If null, no clamping is applied.
   loss_max_clamp: null
 
   # Optional min clamp value for log probabilities for stability, e.g., log q - log p where p or q are very close to zero.
   log_prob_min_clamp: null
+
+  # Renormalize teacher and student probabilities on the teacher-selected top-k support.
+  # This matches OPSD's optional top_k_loss objective.
+  renormalize_topk: false
+
+  # Temperature applied to teacher prompt log probabilities before top-k renormalization.
+  # Set it equal to actor_rollout_ref.rollout.temperature for OPSD-equivalent forward KL.
+  teacher_logprob_temperature: 1.0
+
+  # Avoid materializing a full-vocabulary log_softmax buffer when computing forward-KL top-k.
+  use_chunked_topk: false
+
+  # Number of flattened tokens processed per chunk when use_chunked_topk is enabled.
+  chunked_topk_chunk_size: 4096
 
   # Optional per-token distillation loss masking.
   token_mask:

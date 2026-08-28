@@ -633,6 +633,16 @@ class PPOTrainer(ABC):
             self.global_steps,
         )
         self.teacher_checkpoint_manager.update_weights(self.global_steps)
+        lr_multiplier = self.distillation_config.teacher_update_lr_multiplier
+        if lr_multiplier < 1:
+            lr_updates = self.actor_rollout_wg.scale_actor_learning_rate(lr_multiplier)
+            first_update = lr_updates[0]
+            logger.info(
+                "scaled Student learning rate after Teacher refresh: multiplier=%g, old_lrs=%s, new_lrs=%s",
+                lr_multiplier,
+                first_update["old_lrs"],
+                first_update["new_lrs"],
+            )
 
     # ------------------------------ common methods ------------------------------
 

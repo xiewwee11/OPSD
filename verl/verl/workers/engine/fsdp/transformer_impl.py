@@ -750,6 +750,30 @@ class FSDPEngine(BaseEngine):
         lr = self.lr_scheduler.get_last_lr()[0]  # only return the first group
         return lr
 
+    def scale_learning_rate(self, multiplier: float) -> tuple[list[float], list[float]]:
+        """Scale optimizer and scheduler learning rates without scheduler rebound."""
+        if not isinstance(multiplier, (int, float)) or isinstance(multiplier, bool) or not 0 < multiplier <= 1:
+            raise ValueError("learning-rate multiplier must be a number in (0, 1].")
+        if self.optimizer is None or self.lr_scheduler is None:
+            raise RuntimeError("learning-rate scaling requires an initialized optimizer and scheduler.")
+
+        param_groups = self.optimizer.param_groups
+        base_lrs = getattr(self.lr_scheduler, "base_lrs", None)
+        if base_lrs is None or len(base_lrs) != len(param_groups):
+            raise RuntimeError("learning-rate scaling requires scheduler base_lrs matching optimizer param groups.")
+
+        old_lrs = [float(group["lr"]) for group in param_groups]
+        new_lrs = [lr * multiplier for lr in old_lrs]
+        for group, new_lr in zip(param_groups, new_lrs, strict=True):
+            group["lr"] = new_lr
+            if "initial_lr" in group:
+                group["initial_lr"] *= multiplier
+
+        self.lr_scheduler.base_lrs = [float(lr) * multiplier for lr in base_lrs]
+        if hasattr(self.lr_scheduler, "_last_lr"):
+            self.lr_scheduler._last_lr = new_lrs.copy()
+        return old_lrs, new_lrs
+
     def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
         """
         Move FSDP model and/or optimizer to CPU or GPU with offload support.
@@ -1197,16 +1221,19 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     # Some fused backends compute top-K distillation internally.
                     if distillation_use_topk:
                         aux_outputs = getattr(output, "fused_linear_aux", None)
-                        if aux_outputs is not None and aux_outputs.distillation_losses is not None:
-                            cu_seqlens = input_ids.offsets()
-                            for field_name in ("distillation_losses", "student_mass", "teacher_mass"):
-                                v = getattr(aux_outputs, field_name).squeeze(0)
-                                if self.use_ulysses_sp:
-                                    pad_size = output_args["pad_size"]
-                                    v = gather_outputs_and_unpad(
-                                        v, gather_dim=0, unpad_dim=0, padding_size=pad_size
-                                    )
-                                model_output[field_name] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
+                        if aux_outputs is None or aux_outputs.distillation_losses is None:
+                            raise RuntimeError(
+                                "forward_kl_topk requires full logits or fused top-k auxiliary outputs, but the "
+                                "configured fused-kernel backend returned neither. Set "
+                                "actor_rollout_ref.model.use_fused_kernels=false."
+                            )
+                        cu_seqlens = input_ids.offsets()
+                        for field_name in ("distillation_losses", "student_mass", "teacher_mass"):
+                            v = getattr(aux_outputs, field_name).squeeze(0)
+                            if self.use_ulysses_sp:
+                                pad_size = output_args["pad_size"]
+                                v = gather_outputs_and_unpad(v, gather_dim=0, unpad_dim=0, padding_size=pad_size)
+                            model_output[field_name] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
             else:
                 logits_rmpad = output.logits.squeeze(0)  # (total_nnz, vocab_size)
                 # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.

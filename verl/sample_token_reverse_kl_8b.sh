@@ -29,6 +29,7 @@ THINKING_TAG="s-${STUDENT_ENABLE_THINKING}_t-${TEACHER_ENABLE_THINKING}"
 # epoch: Teacher starts at TEACHER_MODEL, stays frozen within each epoch, and
 #        receives the latest Student weights once a complete epoch finishes.
 TEACHER_UPDATE_MODE="${TEACHER_UPDATE_MODE:-fixed}"
+TEACHER_UPDATE_INTERVAL_EPOCHS="${TEACHER_UPDATE_INTERVAL_EPOCHS:-1}"
 
 
 TRAIN_FILE="${TRAIN_FILE:-/mnt/data/user_workspace/xieweiwei/OPD/verl/limo_sparse.parquet}"
@@ -70,10 +71,10 @@ fi
 PPO_MAX_TOKEN_LEN_PER_GPU="${PPO_MAX_TOKEN_LEN_PER_GPU:-28000}"
 
 ACTOR_LR="${ACTOR_LR:-5e-6}"
-TOTAL_EPOCHS="${TOTAL_EPOCHS:-5}"
+TOTAL_EPOCHS="${TOTAL_EPOCHS:-6}"
 
 # Approximately one checkpoint per 690-question epoch at batch size 24.
-SAVE_FREQ="${SAVE_FREQ:-23}"
+SAVE_FREQ="${SAVE_FREQ:-24}"
 
 # ============================================================
 # Rollout
@@ -106,9 +107,11 @@ AGENT_NUM_WORKERS="${AGENT_NUM_WORKERS:-8}"
 # The semaphore is per agent-loop worker. Twelve in flight per worker gives at
 # most 96 continuation requests across 8 workers. The two Teacher replicas have
 # 48 scheduler slots each, and all triggers are retained rather than dropped.
-CONTINUATION_TRIGGER_THRESHOLD="${CONTINUATION_TRIGGER_THRESHOLD:-3.0}"
+CONTINUATION_TRIGGER_THRESHOLD="${CONTINUATION_TRIGGER_THRESHOLD:-2}"
 CONTINUATION_MAX_TOKENS="${CONTINUATION_MAX_TOKENS:-8}"
+CONTINUATION_WEIGHT_PEAK_NLL="${CONTINUATION_WEIGHT_PEAK_NLL:-2.5}"
 CONTINUATION_MAX_IN_FLIGHT="${CONTINUATION_MAX_IN_FLIGHT:-12}"
+CONTINUATION_PROMPT_SCORE_MAX_RETRIES="${CONTINUATION_PROMPT_SCORE_MAX_RETRIES:-1}"
 
 # ============================================================
 # Experiment
@@ -157,6 +160,7 @@ python3 -m verl.trainer.main_ppo \
     data.train_max_samples=-1 \
     \
     actor_rollout_ref.model.path="${STUDENT_MODEL}" \
+    actor_rollout_ref.model.use_shm=${STUDENT_MODEL_USE_SHM} \
     actor_rollout_ref.model.enable_thinking=${STUDENT_ENABLE_THINKING} \
     actor_rollout_ref.model.use_remove_padding=true \
     actor_rollout_ref.model.enable_gradient_checkpointing=true \
@@ -166,7 +170,7 @@ python3 -m verl.trainer.main_ppo \
     \
     actor_rollout_ref.actor.strategy=fsdp \
     actor_rollout_ref.actor.optim.lr=${ACTOR_LR} \
-    actor_rollout_ref.actor.optim.lr_warmup_steps_ratio=0.03 \
+    actor_rollout_ref.actor.optim.lr_scheduler_type=cosine \
     actor_rollout_ref.actor.optim.weight_decay=0.01 \
     actor_rollout_ref.actor.optim.clip_grad=1.0 \
     actor_rollout_ref.actor.ppo_mini_batch_size=${PPO_MINI_BATCH_SIZE} \
@@ -216,10 +220,13 @@ python3 -m verl.trainer.main_ppo \
     distillation.enabled=true \
     distillation.sync_teacher_weights=false \
     distillation.teacher_update_mode=${TEACHER_UPDATE_MODE} \
+    distillation.teacher_update_interval_epochs=${TEACHER_UPDATE_INTERVAL_EPOCHS} \
     distillation.continuation.enabled=true \
     distillation.continuation.trigger_threshold=${CONTINUATION_TRIGGER_THRESHOLD} \
     distillation.continuation.max_tokens=${CONTINUATION_MAX_TOKENS} \
+    distillation.continuation.weight_peak_nll=${CONTINUATION_WEIGHT_PEAK_NLL} \
     distillation.continuation.max_in_flight=${CONTINUATION_MAX_IN_FLIGHT} \
+    distillation.continuation.prompt_score_max_retries=${CONTINUATION_PROMPT_SCORE_MAX_RETRIES} \
     distillation.n_gpus_per_node=2 \
     distillation.nnodes=1 \
     distillation.distillation_loss.loss_mode=k1 \

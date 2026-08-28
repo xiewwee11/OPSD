@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Parameter guide: README_sample_token_reverse_kl.md
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
 
@@ -26,6 +28,13 @@ TEACHER_MODEL="${TEACHER_MODEL:-/Qwen3-4B}"
 TEACHER_UPDATE_MODE="${TEACHER_UPDATE_MODE:-fixed}"
 
 TEACHER_UPDATE_INTERVAL_EPOCHS="${TEACHER_UPDATE_INTERVAL_EPOCHS:-1}"
+if [[ -z "${TEACHER_UPDATE_LR_MULTIPLIER+x}" ]]; then
+    if [[ "${TEACHER_UPDATE_MODE}" == "epoch" ]]; then
+        TEACHER_UPDATE_LR_MULTIPLIER=0.5
+    else
+        TEACHER_UPDATE_LR_MULTIPLIER=1.0
+    fi
+fi
 TEACHER_UPDATE_TAG="${TEACHER_UPDATE_MODE}"
 
 
@@ -34,7 +43,7 @@ VAL_FILE="${VAL_FILE:-/mnt/data/user_workspace/xieweiwei/OPD/verl/limo_val.parqu
 
 export STUDENT_MODEL_USE_SHM="${STUDENT_MODEL_USE_SHM:-true}"
 
-OUTPUT_DIR="${OUTPUT_DIR:-./output/qwen3_4b_continuation_${TEACHER_UPDATE_TAG}}"
+OUTPUT_DIR="${OUTPUT_DIR:-./output/qwen3_4b_continuation_${TEACHER_UPDATE_TAG}_DAG_nll_1_token_mean}"
 LOG_DIR="${LOG_DIR:-./logs}"
 
 mkdir -p "${OUTPUT_DIR}" "${LOG_DIR}"
@@ -42,8 +51,6 @@ mkdir -p "${OUTPUT_DIR}" "${LOG_DIR}"
 # ============================================================
 # Training
 # ============================================================
-
-# Four prompts per Student H100. With 690 samples this gives about 29
 # optimizer steps per epoch and remains divisible by all 6 actor ranks.
 TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-30}"
 PPO_MINI_BATCH_SIZE="${PPO_MINI_BATCH_SIZE:-30}"
@@ -67,27 +74,34 @@ fi
 # Allows better dynamic packing on 80G H100.
 PPO_MAX_TOKEN_LEN_PER_GPU="${PPO_MAX_TOKEN_LEN_PER_GPU:-32768}"
 
-ACTOR_LR="${ACTOR_LR:-5e-6}"
-TOTAL_EPOCHS="${TOTAL_EPOCHS:-5}"
+ACTOR_LR="${ACTOR_LR:-3e-6}"
+TOTAL_EPOCHS="${TOTAL_EPOCHS:-6}"
 
-# Approximately one checkpoint per 690-question epoch at batch size 24.
-SAVE_FREQ="${SAVE_FREQ:-23}"
+# Actor loss = task-reward PG loss + this coefficient times sampled-token
+# reverse-KL PG loss. Task rewards are binary results from math_reward.py.
+USE_TASK_REWARDS="${USE_TASK_REWARDS:-false}"
+DISTILLATION_LOSS_COEF="${DISTILLATION_LOSS_COEF:-1.0}"
+
+# With the current 722-row dataset and drop_last=true, batch size 30 gives 24
+# optimizer steps per epoch, so this saves once per completed epoch.
+SAVE_FREQ="${SAVE_FREQ:-24}"
 
 # ============================================================
 # Rollout
 # ============================================================
 
 MAX_RESPONSE_LENGTH="${MAX_RESPONSE_LENGTH:-8192}"
-STUDENT_MAX_MODEL_LEN="${STUDENT_MAX_MODEL_LEN:-12480}"
+
+STUDENT_MAX_MODEL_LEN="${STUDENT_MAX_MODEL_LEN:-12288}"
 
 ROLLOUT_N="${ROLLOUT_N:-1}"
 ROLLOUT_TP="${ROLLOUT_TP:-1}"
 ROLLOUT_DP="${ROLLOUT_DP:-1}"
 ROLLOUT_PP="${ROLLOUT_PP:-1}"
 
-# 24 prompts / 6 rollout replicas = 4 initial rollouts per replica. Extra
+# 30 prompts / 6 rollout replicas = 5 initial rollouts per replica. Extra
 # scheduler slots absorb Student prompt-scoring requests for Teacher branches.
-STUDENT_MAX_NUM_SEQS="${STUDENT_MAX_NUM_SEQS:-16}"
+STUDENT_MAX_NUM_SEQS="${STUDENT_MAX_NUM_SEQS:-24}"
 STUDENT_MAX_NUM_BATCHED_TOKENS="${STUDENT_MAX_NUM_BATCHED_TOKENS:-49152}"
 STUDENT_GPU_MEMORY_UTILIZATION="${STUDENT_GPU_MEMORY_UTILIZATION:-0.65}"
 
@@ -101,19 +115,21 @@ TEACHER_GPU_MEMORY_UTILIZATION="${TEACHER_GPU_MEMORY_UTILIZATION:-0.72}"
 
 AGENT_NUM_WORKERS="${AGENT_NUM_WORKERS:-8}"
 
-# The semaphore is per agent-loop worker. Twelve in flight per worker gives at
-# most 96 continuation requests across 8 workers. The two Teacher replicas have
-# 48 scheduler slots each, and all triggers are retained rather than dropped.
-CONTINUATION_TRIGGER_THRESHOLD="${CONTINUATION_TRIGGER_THRESHOLD:-3.0}"
+# The semaphore is per agent-loop worker. Twenty-four in flight per worker gives
+# at most 192 continuation requests across 8 workers; excess requests wait in the
+# two Teacher replicas' schedulers rather than being dropped.
+CONTINUATION_TRIGGER_THRESHOLD="${CONTINUATION_TRIGGER_THRESHOLD:-2}"
+# Total branch length: one shared Student trigger token plus up to 7 Teacher tokens.
 CONTINUATION_MAX_TOKENS="${CONTINUATION_MAX_TOKENS:-8}"
-CONTINUATION_MAX_IN_FLIGHT="${CONTINUATION_MAX_IN_FLIGHT:-16}"
+CONTINUATION_WEIGHT_PEAK_NLL="${CONTINUATION_WEIGHT_PEAK_NLL:-2.5}"
+CONTINUATION_MAX_IN_FLIGHT="${CONTINUATION_MAX_IN_FLIGHT:-48}"
 
 # ============================================================
 # Experiment
 # ============================================================
 
-PROJECT_NAME="${PROJECT_NAME:-k1_pg_continuation_8h100}"
-EXPERIMENT_NAME="${EXPERIMENT_NAME:-qwen3_4b_6student_2teacher_${TEACHER_UPDATE_TAG}_k1_pg_continuation_sparse_n${ROLLOUT_N}}"
+PROJECT_NAME="${PROJECT_NAME:-continuation_fixed}"
+EXPERIMENT_NAME="${EXPERIMENT_NAME:-qwen3_4b_continuation_fixed_DAG_nll_1_token_mean}"
 
 TIMESTAMP="$(date '+%Y%m%d-%H%M%S')"
 LOG_FILE="${LOG_DIR}/${EXPERIMENT_NAME}-${TIMESTAMP}.log"
@@ -155,6 +171,7 @@ python3 -m verl.trainer.main_ppo \
     data.train_max_samples=-1 \
     \
     actor_rollout_ref.model.path="${STUDENT_MODEL}" \
+    actor_rollout_ref.model.use_shm=${STUDENT_MODEL_USE_SHM} \
     actor_rollout_ref.model.enable_thinking=false \
     actor_rollout_ref.model.use_remove_padding=true \
     actor_rollout_ref.model.enable_gradient_checkpointing=true \
@@ -164,7 +181,7 @@ python3 -m verl.trainer.main_ppo \
     \
     actor_rollout_ref.actor.strategy=fsdp \
     actor_rollout_ref.actor.optim.lr=${ACTOR_LR} \
-    actor_rollout_ref.actor.optim.lr_warmup_steps_ratio=0.03 \
+    actor_rollout_ref.actor.optim.lr_scheduler_type=cosine \
     actor_rollout_ref.actor.optim.weight_decay=0.01 \
     actor_rollout_ref.actor.optim.clip_grad=1.0 \
     actor_rollout_ref.actor.ppo_mini_batch_size=${PPO_MINI_BATCH_SIZE} \
@@ -173,7 +190,7 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.actor.use_dynamic_bsz=true \
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=${PPO_MAX_TOKEN_LEN_PER_GPU} \
     actor_rollout_ref.actor.ulysses_sequence_parallel_size=1 \
-    actor_rollout_ref.actor.loss_agg_mode=token-mean \
+    actor_rollout_ref.actor.loss_agg_mode=seq-mean-token-mean \
     actor_rollout_ref.actor.entropy_coeff=0.0 \
     actor_rollout_ref.actor.calculate_entropy=false \
     actor_rollout_ref.actor.use_kl_loss=false \
@@ -215,16 +232,20 @@ python3 -m verl.trainer.main_ppo \
     distillation.sync_teacher_weights=false \
     distillation.teacher_update_mode=${TEACHER_UPDATE_MODE} \
     distillation.teacher_update_interval_epochs=${TEACHER_UPDATE_INTERVAL_EPOCHS} \
+    distillation.teacher_update_lr_multiplier=${TEACHER_UPDATE_LR_MULTIPLIER} \
     distillation.continuation.enabled=true \
     distillation.continuation.trigger_threshold=${CONTINUATION_TRIGGER_THRESHOLD} \
     distillation.continuation.max_tokens=${CONTINUATION_MAX_TOKENS} \
+    distillation.continuation.weight_peak_nll=${CONTINUATION_WEIGHT_PEAK_NLL} \
     distillation.continuation.max_in_flight=${CONTINUATION_MAX_IN_FLIGHT} \
     distillation.n_gpus_per_node=2 \
     distillation.nnodes=1 \
     distillation.distillation_loss.loss_mode=k1 \
     distillation.distillation_loss.use_policy_gradient=true \
     distillation.distillation_loss.policy_loss_mode=vanilla \
-    distillation.distillation_loss.use_task_rewards=false \
+    distillation.distillation_loss.use_task_rewards=${USE_TASK_REWARDS} \
+    distillation.distillation_loss.distillation_loss_coef=${DISTILLATION_LOSS_COEF} \
+    distillation.distillation_loss.loss_agg_mode=token-mean \
     distillation.distillation_loss.clip_ratio=0.2 \
     distillation.distillation_loss.clip_ratio_low=0.2 \
     distillation.distillation_loss.clip_ratio_high=0.2 \

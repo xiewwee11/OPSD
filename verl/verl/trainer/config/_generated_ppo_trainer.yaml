@@ -289,6 +289,7 @@ actor_rollout_ref:
       temperature: 0
       'n': 1
       do_sample: false
+      max_tokens: null
     multi_turn:
       _target_: verl.workers.config.MultiTurnConfig
       enable: false
@@ -795,6 +796,17 @@ distillation:
   _target_: verl.workers.config.DistillationConfig
   enabled: false
   sync_teacher_weights: false
+  teacher_update_mode: fixed
+  teacher_update_interval_epochs: 1
+  teacher_update_lr_multiplier: 1.0
+  continuation:
+    _target_: verl.workers.config.DistillationContinuationConfig
+    enabled: false
+    trigger_threshold: 2.0
+    max_tokens: 8
+    weight_peak_nll: 2.5
+    max_in_flight: 32
+    prompt_score_max_retries: 1
   distillation_loss:
     _target_: verl.workers.config.DistillationLossConfig
     loss_mode: k3
@@ -802,8 +814,13 @@ distillation:
     kl_temperature: 1.0
     use_task_rewards: true
     distillation_loss_coef: 1.0
+    loss_agg_mode: token-mean
     loss_max_clamp: null
     log_prob_min_clamp: null
+    renormalize_topk: false
+    teacher_logprob_temperature: 1.0
+    use_chunked_topk: false
+    chunked_topk_chunk_size: 4096
     token_mask:
       _target_: verl.workers.config.DistillationTokenMaskConfig
       mode: none
@@ -846,6 +863,12 @@ distillation:
         enable_prefix_caching: true
         disable_log_stats: true
         skip_tokenizer_init: true
+        checkpoint_engine:
+          _target_: verl.workers.config.CheckpointEngineConfig
+          backend: naive
+          update_weights_bucket_megabytes: 2048
+          engine_kwargs: {}
+          custom_backend_module: null
         prompt_length: ${oc.select:actor_rollout_ref.rollout.prompt_length}
         response_length: ${oc.select:actor_rollout_ref.rollout.response_length}
         temperature: ${oc.select:actor_rollout_ref.rollout.temperature}

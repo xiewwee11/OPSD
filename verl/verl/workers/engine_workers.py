@@ -158,6 +158,11 @@ class TrainingWorker(Worker, DistProfilerExtension):
         self.engine.to(device=device, model=model, optimizer=optimizer, grad=grad)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def scale_learning_rate(self, multiplier: float) -> tuple[list[float], list[float]]:
+        """Forward learning-rate scaling to the underlying training engine."""
+        return self.engine.scale_learning_rate(multiplier)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def set_loss_fn(self, loss_fn):
         self.loss_fn = loss_fn
 
@@ -692,6 +697,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     def update_actor(self, data: TensorDict) -> TensorDict:
         output = self.actor.train_mini_batch(data=data)
         return output.cpu() if output is not None else None
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def scale_actor_learning_rate(self, multiplier: float) -> dict[str, list[float]]:
+        """Scale the Student actor learning rate on every actor rank."""
+        assert "actor" in self.role, "scale_actor_learning_rate only supports the actor role"
+        old_lrs, new_lrs = self.actor.scale_learning_rate(multiplier)
+        return {"old_lrs": old_lrs, "new_lrs": new_lrs}
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):

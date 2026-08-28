@@ -15,6 +15,8 @@
 """Online teacher-continuation weights for sampled-token PG-OPD."""
 
 import asyncio
+import logging
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -25,15 +27,16 @@ import torch
 from verl.workers.config import DistillationContinuationConfig
 from verl.workers.rollout.replica import TokenOutput
 
+logger = logging.getLogger(__name__)
+
 # Compact, fixed-size statistics transferred with each trajectory.
-CONTINUATION_STATS_SIZE = 7
+CONTINUATION_STATS_SIZE = 6
 TRIGGER_COUNT = 0
 VALID_COUNT = 1
 M_SUM = 2
-ALPHA_SUM = 3
-BETA_SUM = 4
-WEIGHT_SUM = 5
-ELAPSED_SECONDS = 6
+NLL_SUM = 3
+WEIGHT_SUM = 4
+ELAPSED_SECONDS = 5
 
 
 @dataclass
@@ -45,59 +48,32 @@ class TeacherContinuationResult:
     stats: torch.Tensor
 
 
+class _NonFinitePromptScoresError(ValueError):
+    """A retryable vLLM prompt-scoring numerical failure."""
+
+
 def continuation_weight(
     *,
-    trigger_index: int,
-    student_y_logprobs: torch.Tensor,
-    teacher_y_logprobs: torch.Tensor,
-    teacher_z_logprobs: torch.Tensor,
     student_z_logprobs: torch.Tensor,
-    max_tokens: int,
-) -> tuple[float, float, float, int]:
-    """Compute ``(weight, alpha, beta, m)`` while excluding ``y_t`` and ``z_0``."""
-    tensors = (student_y_logprobs, teacher_y_logprobs, teacher_z_logprobs, student_z_logprobs)
-    if any(not torch.isfinite(value).all() for value in tensors):
+    weight_peak_nll: float,
+) -> tuple[float, float, int]:
+    """Compute ``(weight, nll, m)`` on Student-scored Teacher continuation tokens."""
+    if student_z_logprobs.ndim != 1:
+        raise ValueError("Teacher continuation expects one-dimensional Student log probabilities.")
+    if not torch.isfinite(student_z_logprobs).all():
         raise ValueError("Teacher continuation received non-finite log probabilities.")
-    if any(value.ndim != 1 for value in tensors):
-        raise ValueError("Teacher continuation expects one-dimensional sampled-token logprob tensors.")
-    if student_y_logprobs.shape != teacher_y_logprobs.shape:
-        raise ValueError(
-            "Student/teacher trajectory logprobs must have the same shape, got "
-            f"{tuple(student_y_logprobs.shape)} and {tuple(teacher_y_logprobs.shape)}."
-        )
-    if trigger_index < 0 or trigger_index >= student_y_logprobs.numel():
-        raise IndexError(f"Invalid continuation trigger index {trigger_index}.")
+    if isinstance(weight_peak_nll, bool) or not math.isfinite(weight_peak_nll) or weight_peak_nll <= 0:
+        raise ValueError("Teacher continuation weight_peak_nll must be finite and positive.")
 
-    m = min(
-        max_tokens - 1,
-        student_y_logprobs.numel() - trigger_index - 1,
-        teacher_z_logprobs.numel() - 1,
-        student_z_logprobs.numel() - 1,
-    )
-    if m <= 0:
-        return 1.0, 1.0, 1.0, 0
+    m = student_z_logprobs.numel()
+    if m == 0:
+        return 1.0, 0.0, 0
 
-    student_y_future = student_y_logprobs[trigger_index + 1 : trigger_index + 1 + m].float()
-    teacher_y_future = teacher_y_logprobs[trigger_index + 1 : trigger_index + 1 + m].float()
-    teacher_z_future = teacher_z_logprobs[1 : 1 + m].float()
-    student_z_future = student_z_logprobs[1 : 1 + m].float()
-    alpha = torch.exp(-torch.relu(student_y_future - teacher_y_future).mean())
-    beta = torch.exp(-torch.relu(teacher_z_future - student_z_future).mean())
-
-    # r_t = teacher_logprob - student_logprob = -D_t.
-    reward = teacher_y_logprobs[trigger_index] - student_y_logprobs[trigger_index]
-    if reward > 0:
-        weight = alpha * beta
-    elif reward < 0:
-        weight = (1.0 - alpha) * beta
-    else:
-        weight = 0.5 * beta
-    values = (weight, alpha, beta)
-    if any(not torch.isfinite(value) for value in values):
-        raise ValueError("Teacher continuation produced a non-finite alpha, beta, or weight.")
-    if not 0.0 <= weight.item() <= 1.0:
-        raise ValueError(f"Teacher continuation weight must be in [0, 1], got {weight.item()}.")
-    return weight.item(), alpha.item(), beta.item(), m
+    nll = -student_z_logprobs.float().mean()
+    weight = nll * torch.exp(-nll / weight_peak_nll)
+    if not torch.isfinite(nll) or not torch.isfinite(weight) or nll.item() < 0 or weight.item() < 0:
+        raise ValueError("Teacher continuation produced an invalid NLL or weight.")
+    return weight.item(), nll.item(), m
 
 
 def _routing_scalar(value: Any, default: Any = None) -> Any:
@@ -174,9 +150,81 @@ class TeacherContinuationCalculator:
                 "Sampled-token continuation requires exactly one prompt logprob per token, got "
                 f"ids={tuple(ids.shape)}, logprobs={tuple(logprobs.shape)}."
             )
-        if not torch.isfinite(logprobs).all():
-            raise ValueError("vLLM prompt scoring returned non-finite log probabilities.")
         return ids, logprobs
+
+    @staticmethod
+    def _prompt_score_slice(
+        logprobs: torch.Tensor,
+        *,
+        start: int,
+        length: int,
+        stage: str,
+    ) -> torch.Tensor:
+        """Return and validate only the next-token scores consumed by training."""
+        end = start + length
+        if start < 0 or length < 0 or end > logprobs.shape[0]:
+            raise ValueError(
+                f"vLLM prompt scoring did not cover {stage}: sequence_length={logprobs.shape[0]}, "
+                f"requested_slice=[{start}:{end}]."
+            )
+        used = logprobs[start:end, 0]
+        finite = torch.isfinite(used)
+        if finite.all():
+            return used
+
+        invalid = used[~finite]
+        relative_positions = (~finite).nonzero(as_tuple=False).flatten()
+        absolute_positions = (relative_positions + start).tolist()
+        position_summary = absolute_positions[:8]
+        if len(absolute_positions) > len(position_summary):
+            position_summary.append("...")
+        raise _NonFinitePromptScoresError(
+            f"vLLM prompt scoring returned non-finite log probabilities in {stage}: "
+            f"sequence_length={logprobs.shape[0]}, used_slice=[{start}:{end}], "
+            f"invalid_count={invalid.numel()}, nan_count={torch.isnan(invalid).sum().item()}, "
+            f"posinf_count={torch.isposinf(invalid).sum().item()}, "
+            f"neginf_count={torch.isneginf(invalid).sum().item()}, positions={position_summary}."
+        )
+
+    async def _score_prompt(
+        self,
+        client: Any,
+        semaphore: asyncio.Semaphore,
+        *,
+        prompt_ids: list[int],
+        score_start: int,
+        score_length: int,
+        stage: str,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Score a prompt and retry only retryable non-finite results."""
+        for attempt in range(self.config.prompt_score_max_retries + 1):
+            scored = await self._generate(
+                client,
+                semaphore,
+                prompt_ids=prompt_ids,
+                **kwargs,
+            )
+            ids, logprobs = self._prompt_scores(scored, len(prompt_ids))
+            try:
+                used = self._prompt_score_slice(
+                    logprobs,
+                    start=score_start,
+                    length=score_length,
+                    stage=stage,
+                )
+            except _NonFinitePromptScoresError as exc:
+                if attempt >= self.config.prompt_score_max_retries:
+                    raise
+                logger.warning(
+                    "%s Retrying the identical prompt-scoring request (%d/%d).",
+                    exc,
+                    attempt + 1,
+                    self.config.prompt_score_max_retries,
+                )
+                continue
+            return ids, logprobs, used
+        raise AssertionError("unreachable")
 
     def _headroom(
         self,
@@ -201,8 +249,8 @@ class TeacherContinuationCalculator:
         rollout_id: int,
         multi_modal_data: dict[str, Any],
         mm_processor_kwargs: Optional[dict[str, Any]],
-    ) -> tuple[int, torch.Tensor, torch.Tensor]:
-        teacher_prefix = teacher_prompt_ids + response_ids[:trigger_index]
+    ) -> tuple[int, torch.Tensor]:
+        teacher_prefix = teacher_prompt_ids + response_ids[: trigger_index + 1]
         generated = await self._generate(
             self.teacher_client,
             self._teacher_semaphore,
@@ -214,7 +262,6 @@ class TeacherContinuationCalculator:
                 "top_k": -1,
                 "repetition_penalty": 1.0,
                 "ignore_eos": False,
-                "logprobs": True,
             },
             image_data=multi_modal_data.get("images"),
             video_data=multi_modal_data.get("videos"),
@@ -223,21 +270,19 @@ class TeacherContinuationCalculator:
             routing_group_id=routing_group_id,
             rollout_id=rollout_id,
         )
-        teacher_z_logprobs = torch.as_tensor(generated.log_probs or [], dtype=torch.float32)
-        if len(generated.token_ids) != teacher_z_logprobs.numel():
-            raise ValueError(
-                "Teacher continuation token/logprob length mismatch: "
-                f"tokens={len(generated.token_ids)}, logprobs={teacher_z_logprobs.numel()}."
-            )
-        if len(generated.token_ids) <= 1:
-            return trigger_index, teacher_z_logprobs, torch.empty(0, dtype=torch.float32)
+        if not generated.token_ids:
+            return trigger_index, torch.empty(0, dtype=torch.float32)
 
-        student_prefix = student_prompt_ids + response_ids[:trigger_index]
+        student_prefix = student_prompt_ids + response_ids[: trigger_index + 1]
         student_sequence = student_prefix + generated.token_ids
-        scored = await self._generate(
+        start = len(student_prefix) - 1
+        _, _, student_z_logprobs = await self._score_prompt(
             self.student_client,
             self._student_semaphore,
             prompt_ids=student_sequence,
+            score_start=start,
+            score_length=len(generated.token_ids),
+            stage=f"Student continuation branch at trigger_index={trigger_index}",
             sampling_params={"max_tokens": 1, "temperature": 1.0, "prompt_logprobs": 0},
             image_data=multi_modal_data.get("images"),
             video_data=multi_modal_data.get("videos"),
@@ -246,12 +291,9 @@ class TeacherContinuationCalculator:
             routing_group_id=routing_group_id,
             rollout_id=rollout_id,
         )
-        _, student_prompt_logprobs = self._prompt_scores(scored, len(student_sequence))
-        start = len(student_prefix) - 1
-        student_z_logprobs = student_prompt_logprobs[start : start + len(generated.token_ids), 0]
         if student_z_logprobs.numel() != len(generated.token_ids):
             raise ValueError("Student branch prompt scoring did not cover the full teacher continuation.")
-        return trigger_index, teacher_z_logprobs, student_z_logprobs
+        return trigger_index, student_z_logprobs
 
     async def compute(
         self,
@@ -289,10 +331,14 @@ class TeacherContinuationCalculator:
                 f"got sequence length {len(teacher_sequence)} and "
                 f"teacher_max_model_len={self.teacher_max_model_len}."
             )
-        teacher_scored = await self._generate(
+        response_start = len(teacher_prompt_ids) - 1
+        teacher_ids, teacher_logprobs, teacher_y = await self._score_prompt(
             self.teacher_client,
             self._teacher_semaphore,
             prompt_ids=teacher_sequence,
+            score_start=response_start,
+            score_length=len(response_ids),
+            stage=f"Teacher response scoring for routing_group_id={routing_group_id!r}",
             sampling_params={"max_tokens": 1, "temperature": 1.0, "prompt_logprobs": 0},
             image_data=multi_modal_data.get("images"),
             video_data=multi_modal_data.get("videos"),
@@ -301,9 +347,6 @@ class TeacherContinuationCalculator:
             routing_group_id=routing_group_id,
             rollout_id=rollout_id,
         )
-        teacher_ids, teacher_logprobs = self._prompt_scores(teacher_scored, len(teacher_sequence))
-        response_start = len(teacher_prompt_ids) - 1
-        teacher_y = teacher_logprobs[response_start : response_start + len(response_ids), 0]
         if teacher_y.numel() != student_y.numel():
             raise ValueError("Teacher prompt scoring did not cover the full student response.")
 
@@ -314,11 +357,10 @@ class TeacherContinuationCalculator:
 
         branch_specs: list[tuple[int, int]] = []
         for trigger_index in trigger_indices:
-            teacher_prefix_length = len(teacher_prompt_ids) + trigger_index
-            student_prefix_length = len(student_prompt_ids) + trigger_index
+            teacher_prefix_length = len(teacher_prompt_ids) + trigger_index + 1
+            student_prefix_length = len(student_prompt_ids) + trigger_index + 1
             branch_token_limit = min(
-                self.config.max_tokens,
-                len(response_ids) - trigger_index,
+                self.config.max_tokens - 1,
                 self._headroom(
                     self.teacher_max_model_len,
                     teacher_prefix_length,
@@ -330,14 +372,12 @@ class TeacherContinuationCalculator:
                     reserve_generated_token=True,
                 ),
             )
-            # With only z_0 there is no term in alpha/beta, so avoid both requests.
-            if branch_token_limit > 1:
+            if branch_token_limit > 0:
                 branch_specs.append((trigger_index, branch_token_limit))
 
         valid_count = 0
         m_sum = 0
-        alpha_sum = 0.0
-        beta_sum = 0.0
+        nll_sum = 0.0
         weight_sum = 0.0
         # Keep a rolling window instead of imposing a barrier after each chunk.
         # As soon as one Teacher decode finishes it can enter Student scoring,
@@ -367,22 +407,17 @@ class TeacherContinuationCalculator:
                     )
                 completed, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
                 for task in completed:
-                    trigger_index, teacher_z, student_z = task.result()
-                    weight, alpha, beta, m = continuation_weight(
-                        trigger_index=trigger_index,
-                        student_y_logprobs=student_y,
-                        teacher_y_logprobs=teacher_y,
-                        teacher_z_logprobs=teacher_z,
+                    trigger_index, student_z = task.result()
+                    weight, nll, m = continuation_weight(
                         student_z_logprobs=student_z,
-                        max_tokens=self.config.max_tokens,
+                        weight_peak_nll=self.config.weight_peak_nll,
                     )
                     if m == 0:
                         continue
                     token_weights[trigger_index] = weight
                     valid_count += 1
                     m_sum += m
-                    alpha_sum += alpha
-                    beta_sum += beta
+                    nll_sum += nll
                     weight_sum += weight
         except BaseException:
             for task in pending:
@@ -390,15 +425,14 @@ class TeacherContinuationCalculator:
             await asyncio.gather(*pending, return_exceptions=True)
             raise
 
-        if not torch.isfinite(token_weights).all() or ((token_weights < 0) | (token_weights > 1)).any():
+        if not torch.isfinite(token_weights).all() or (token_weights < 0).any():
             raise ValueError("Teacher continuation produced invalid token weights.")
         stats = torch.tensor(
             [
                 len(trigger_indices),
                 valid_count,
                 m_sum,
-                alpha_sum,
-                beta_sum,
+                nll_sum,
                 weight_sum,
                 time.perf_counter() - started,
             ],
