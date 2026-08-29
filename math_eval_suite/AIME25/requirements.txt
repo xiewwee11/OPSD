@@ -1,0 +1,3 @@
+# Dataset loading and stable mathematical-equivalence scoring.
+datasets>=2.18.0
+math-verify==0.8.0

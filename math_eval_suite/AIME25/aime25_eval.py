@@ -31,8 +31,9 @@ DEFAULT_SYSTEM_PROMPT = (
     "carefully and give the final answer as an integer from 0 to 999."
 )
 DEFAULT_USER_TEMPLATE = (
-    "Solve the following AIME problem. Show your reasoning, then put only the "
-    "final integer answer in \\boxed{{}}.\n\nProblem:\n{question}"
+    "Solve the following AIME problem. Reason step by step. End your response "
+    "with exactly one final integer answer from 0 to 999 in the form "
+    "\\boxed{{answer}}. Do not write anything after the box.\n\nProblem:\n{question}"
 )
 
 
@@ -84,7 +85,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--system-prompt", default=DEFAULT_SYSTEM_PROMPT)
     parser.add_argument("--user-template", default=DEFAULT_USER_TEMPLATE)
     parser.add_argument("--overwrite", action="store_true")
-    parser.add_argument("--allow-fallback", action="store_true", default=True, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--allow-fallback",
+        action="store_true",
+        help=(
+            "Also accept an unboxed final-answer marker or short final line. "
+            "Disabled by default so reported results use strict boxed-answer grading."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -307,17 +315,20 @@ def generate(args: argparse.Namespace, dataset: list[dict[str, Any]], output: Pa
     # Validate formatting once before creating hundreds of worker futures.
     build_messages(dataset[0]["question"], args.system_prompt, args.user_template)
     existing = {} if args.overwrite else read_latest_generations(output)
+    completed_existing = {
+        key: row for key, row in existing.items() if row.get("status") == "ok"
+    }
     jobs = [
         (item, sample_id)
         for item in dataset
         for sample_id in range(args.n)
-        if (item["id"], sample_id) not in existing
+        if (item["id"], sample_id) not in completed_existing
     ]
     output.parent.mkdir(parents=True, exist_ok=True)
     mode = "w" if args.overwrite else "a"
     lock = threading.Lock()
     total = len(dataset) * args.n
-    completed = len(existing)
+    completed = len(completed_existing)
     print(f"generation_total={total} pending={len(jobs)} output={output}")
     with output.open(mode, encoding="utf-8") as handle:
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
@@ -335,7 +346,7 @@ def generate(args: argparse.Namespace, dataset: list[dict[str, Any]], output: Pa
                 )
 
 
-_BOX_MARKERS = ("\\boxed", "\\fbox")
+_BOX_MARKERS = ("\\boxed",)
 _ANSWER_WORDS = r"(?:final\s+answer|answer|答案)"
 
 
@@ -368,43 +379,22 @@ def boxed_values(text: str) -> list[str]:
     return [value for _, value in sorted(found)]
 
 
-def candidate_integer(value: str) -> int | None:
-    value = value.strip()
-    value = re.sub(r"\\(?:text|mathrm|operatorname)\{([^{}]*)\}", r"\1", value)
-    value = value.replace("$", "").replace(",", "").strip()
-    exact = re.fullmatch(r"[{}()\s]*([+-]?\d{1,4})[{}()\s]*", value)
-    if exact:
-        number = int(exact.group(1))
-        return number if 0 <= number <= 999 else None
-    numbers = re.findall(r"(?<![\w.])[+-]?\d{1,4}(?![\w.])", value)
-    for raw in reversed(numbers):
-        number = int(raw)
-        if 0 <= number <= 999:
-            return number
-    return None
-
-
-def extract_answer(text: str, allow_fallback: bool = True) -> tuple[int | None, str]:
+def extract_answer(text: str, allow_fallback: bool = False) -> tuple[str | None, str]:
     boxed = boxed_values(text)
-    for value in reversed(boxed):
-        answer = candidate_integer(value)
-        if answer is not None:
-            return answer, "boxed"
+    if boxed:
+        answer = boxed[-1].strip()
+        return (answer, "boxed") if answer else (None, "none")
     if allow_fallback:
         pattern = re.compile(
-            rf"{_ANSWER_WORDS}\s*(?:is|=|:|为)?\s*[^\d+\-]*([+-]?\d{{1,4}})(?!\d)",
-            re.IGNORECASE,
+            rf"{_ANSWER_WORDS}\s*(?:is|=|:|为)?\s*(.+?)\s*$",
+            re.IGNORECASE | re.MULTILINE,
         )
         matches = pattern.findall(text)
-        for raw in reversed(matches):
-            answer = candidate_integer(raw)
-            if answer is not None:
-                return answer, "answer_marker"
+        if matches:
+            return matches[-1].strip().strip(".$"), "answer_marker"
         nonempty_lines = [line.strip() for line in text.splitlines() if line.strip()]
-        for line in reversed(nonempty_lines):
-            answer = candidate_integer(line)
-            if answer is not None and re.fullmatch(r"[^\d]*[+-]?\d{1,4}[^\d]*", line):
-                return answer, "last_line"
+        if nonempty_lines and len(nonempty_lines[-1]) <= 160:
+            return nonempty_lines[-1].strip().strip(".$"), "last_line"
     return None, "none"
 
 
@@ -414,6 +404,41 @@ def integer_reference(value: Any) -> int | None:
         return None
     answer = int(match.group(1))
     return answer if 0 <= answer <= 999 else None
+
+
+def math_verify_input(value: Any) -> str:
+    text = str(value).strip()
+    if len(text) >= 2 and text.startswith("$") and text.endswith("$"):
+        text = text[1:-1].strip()
+    return f"${text}$"
+
+
+def verify_aime_answer(prediction: str | None, reference: Any) -> tuple[bool, str]:
+    """Compare a strictly extracted answer with the AIME integer reference."""
+    reference_integer = integer_reference(reference)
+    if reference_integer is None:
+        return False, "invalid_reference"
+    if prediction is None:
+        return False, "no_answer"
+    try:
+        from math_verify import parse, verify  # type: ignore
+
+        expected = parse(math_verify_input(reference), fallback_mode="no_fallback")
+        predicted = parse(math_verify_input(prediction), fallback_mode="no_fallback")
+        if verify(expected, predicted, timeout_seconds=5):
+            return True, "math_verify"
+        method = "normalized_string_after_math_verify_false"
+    except ImportError as exc:
+        raise RuntimeError(
+            "AIME25 scoring requires math_verify==0.8.0. "
+            "Install it with: pip install -r AIME25/requirements.txt"
+        ) from exc
+    except Exception:
+        method = "normalized_string_after_math_verify_error"
+
+    prediction_normalized = re.sub(r"\s+", "", str(prediction).replace("$", ""))
+    reference_normalized = re.sub(r"\s+", "", str(reference).replace("$", ""))
+    return prediction_normalized == reference_normalized, method
 
 
 def model_slug(model: str) -> str:
@@ -440,7 +465,6 @@ def score(args: argparse.Namespace, dataset: list[dict[str, Any]], generations: 
     problem_rows: list[dict[str, Any]] = []
     with comparison.open("w", encoding="utf-8") as handle:
         for item in dataset:
-            reference = integer_reference(item["answer"])
             samples = by_id.get(item["id"], [])
             scored_samples: list[dict[str, Any]] = []
             for sample_id in range(max(args.n, 1)):
@@ -459,14 +483,16 @@ def score(args: argparse.Namespace, dataset: list[dict[str, Any]], generations: 
                     result["error"] = row.get("error")
                 else:
                     extracted, method = extract_answer(str(row.get("response", "")), args.allow_fallback)
+                    is_correct, grading_method = verify_aime_answer(extracted, item["answer"])
                     result.update({"extracted_answer": extracted, "extraction_method": method,
+                                   "grading_method": grading_method,
                                    "model_response": row.get("response", "")})
-                    if extracted is None:
-                        status = "no_answer"
-                    elif reference is None:
-                        status = "invalid_reference"
-                    else:
-                        status = "correct" if extracted == reference else "incorrect"
+                    status = (
+                        "correct" if is_correct else
+                        "no_answer" if extracted is None else
+                        "invalid_reference" if grading_method == "invalid_reference" else
+                        "incorrect"
+                    )
                 result["status"] = status
                 result["is_correct"] = status == "correct"
                 counts[status] += 1
@@ -506,6 +532,9 @@ def score(args: argparse.Namespace, dataset: list[dict[str, Any]], generations: 
         "accuracy": correct_problems / total if total else 0.0,
         "pass_at_1": pass_at_1,
         "pass_at_1_definition": "mean_i(correct_samples_i / num_samples_i)",
+        f"avg_at_{max(args.n, 1)}": pass_at_1,
+        f"avg_at_{max(args.n, 1)}_pct": 100.0 * pass_at_1,
+        "avg_at_n_definition": "correct generations / (problems * n)",
         "pass_k": pass_k,
         "pass_at_k": pass_at_k,
         f"pass_at_{pass_k}": pass_at_k,
@@ -534,6 +563,14 @@ def main() -> int:
     args = parse_args()
     if args.mode != "score" and not args.model:
         raise SystemExit("--model is required for --mode generate/all")
+    if args.mode in ("score", "all"):
+        try:
+            import math_verify  # type: ignore  # noqa: F401
+        except ImportError as exc:
+            raise RuntimeError(
+                "AIME25 scoring requires math_verify==0.8.0. "
+                "Install it with: pip install -r AIME25/requirements.txt"
+            ) from exc
     if args.dataset:
         dataset_rows = load_local_dataset(args.dataset)
     else:
@@ -549,7 +586,16 @@ def main() -> int:
     if args.mode in ("generate", "all"):
         generate(args, dataset, generations)
     if args.mode in ("score", "all"):
-        score(args, dataset, generations, comparison, summary)
+        result = score(args, dataset, generations, comparison, summary)
+        incomplete = sum(
+            result["status_counts"].get(name, 0)
+            for name in ("missing_result", "generation_error")
+        )
+        if incomplete:
+            raise RuntimeError(
+                f"Evaluation is incomplete: {incomplete} samples are missing or failed. "
+                "Run the same command again to retry them."
+            )
     return 0
 
 
