@@ -1,0 +1,60 @@
+DASH — Divergence-Adaptive Supervision Horizons for On-Policy Self-Distillation
+
+This project builds on the third-party material listed below. Those components
+remain under their own licenses, reproduced at their respective sources.
+
+--------------------------------------------------------------------------------
+THIRD-PARTY MATERIAL
+--------------------------------------------------------------------------------
+
+1. TRL (Transformer Reinforcement Learning) — Hugging Face
+   Licensed under the Apache License, Version 2.0.
+   https://github.com/huggingface/trl
+
+   `opsd_trainer.py` is derived from TRL's experimental GOLD trainer
+   (`trl.experimental.gold`), which itself derives from TRL's SFTTrainer / GKD
+   trainer. The generation, vLLM-colocation, PEFT integration, and training-loop
+   scaffolding retain that structure. Portions of `grpo_train.py` and
+   `sft_train.py` follow TRL's example scripts.
+
+2. On-Policy Self-Distillation (OPSD) — Zhao, Xie, Liu, Huang, Pang, Chen, Grover
+   "Self-Distilled Reasoner: On-Policy Self-Distillation for Large Language
+   Models", 2026.
+   https://github.com/siyan-zhao/OPSD
+
+   The main code of this project is based on that repository. The setup it
+   extends — the prompt-asymmetric student/teacher construction, the
+   fixed-teacher-via-disabled-LoRA-adapter mechanism, per-token divergence
+   clipping, and the launch/evaluation script layout — originates in that
+   work's public release. The training dataset
+   `siyanzhao/Openthoughts_math_30k_opsd` on the Hugging Face Hub is likewise
+   released by those authors and is downloaded at runtime rather than
+   redistributed here.
+
+3. lm-evaluation-harness — EleutherAI
+   Licensed under the MIT License.
+   https://github.com/EleutherAI/lm-evaluation-harness
+
+   The answer-normalization and boxed-answer-extraction helpers in
+   `math_reward.py` are adapted from its `hendrycks_math` task utilities, as
+   noted inline in that file.
+
+4. Qwen3 models — Alibaba Cloud
+   Downloaded at runtime from the Hugging Face Hub under their own license
+   terms; no model weights are distributed in this repository.
+
+--------------------------------------------------------------------------------
+CONTRIBUTED BY THIS WORK
+--------------------------------------------------------------------------------
+
+The adaptive supervision-horizon layer and everything built around it:
+
+  * the gap-driven adaptive propagation gates, plus the entropy-driven, two-axis
+    soft-OR, and key-token (top-rho) variants
+  * the backward multi-step aggregation with per-token gate override and the
+    optional EMA value baseline
+  * the scale-vs-structure control path (`--jsd_global_scale`,
+    `--normalize_td_weights`) and the mean-effective-weight computation
+  * the policy-gradient, EOPD, AVSD, PW-OPSD and top-k+tail comparison paths
+  * the correctness-reward (RLVR/GRPO) extension and its TD credit assignment
+  * the multi-checkpoint / multi-seed evaluation driver and its aggregation

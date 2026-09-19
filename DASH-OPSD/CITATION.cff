@@ -1,0 +1,12 @@
+# TODO: complete before public release (author names, DOI/arXiv id, repo URL).
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "DASH: Divergence-Adaptive Supervision Horizons for On-Policy Self-Distillation of Reasoning Models"
+abstract: >-
+  Replaces the uniform aggregation coefficient in on-policy self-distillation with adaptive
+  propagation gates driven by each local divergence's gap to the sequence mean, and a backward
+  multi-step recursion that turns those gates into path-dependent token-level weights.
+type: software
+authors:
+  - name: "TODO"
+year: 2027
