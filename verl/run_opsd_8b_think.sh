@@ -25,7 +25,7 @@ fi
 
 STUDENT_MODEL="${STUDENT_MODEL:-/Qwen3-8B}"
 TEACHER_MODEL="${TEACHER_MODEL:-/Qwen3-8B}"
-TRAIN_FILE="${TRAIN_FILE:-${SCRIPT_DIR}/limo_sparse.parquet}"
+TRAIN_FILE="${TRAIN_FILE:-${SCRIPT_DIR}/limo_solution.parquet}"
 VAL_FILE="${VAL_FILE:-${SCRIPT_DIR}/limo_val.parquet}"
 
 for required_path in "${STUDENT_MODEL}" "${TEACHER_MODEL}" "${TRAIN_FILE}" "${VAL_FILE}"; do
@@ -35,7 +35,7 @@ for required_path in "${STUDENT_MODEL}" "${TEACHER_MODEL}" "${TRAIN_FILE}" "${VA
     fi
 done
 
-OUTPUT_DIR="${OUTPUT_DIR:-${SCRIPT_DIR}/output/qwen3_8b_opsd_baseline_think}"
+OUTPUT_DIR="${OUTPUT_DIR:-${SCRIPT_DIR}/output/qwen3_8b_opsd_think}"
 LOG_DIR="${LOG_DIR:-${SCRIPT_DIR}/logs}"
 mkdir -p "${OUTPUT_DIR}" "${LOG_DIR}"
 
@@ -45,7 +45,7 @@ TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-30}"
 PPO_MINI_BATCH_SIZE="${PPO_MINI_BATCH_SIZE:-30}"
 PPO_MAX_TOKEN_LEN_PER_GPU="${PPO_MAX_TOKEN_LEN_PER_GPU:-30000}"
 ACTOR_LR="${ACTOR_LR:-3e-6}"
-TOTAL_EPOCHS="${TOTAL_EPOCHS:-4}"
+TOTAL_EPOCHS="${TOTAL_EPOCHS:-3}"
 SAVE_FREQ="${SAVE_FREQ:-24}"
 
 # OPSD hyperparameters. The loss support K is independently overridable.
@@ -60,12 +60,12 @@ LOSS_TOKEN_CLIP="${LOSS_TOKEN_CLIP:-0.05}"
 # cost of additional logsumexp kernel launches.
 CHUNKED_TOPK_CHUNK_SIZE="${CHUNKED_TOPK_CHUNK_SIZE:-512}"
 
-MAX_RESPONSE_LENGTH="${MAX_RESPONSE_LENGTH:-8192}"
-STUDENT_MAX_MODEL_LEN="${STUDENT_MAX_MODEL_LEN:-12480}"
+MAX_RESPONSE_LENGTH="${MAX_RESPONSE_LENGTH:-12288}"
+STUDENT_MAX_MODEL_LEN="${STUDENT_MAX_MODEL_LEN:-16480}"
 STUDENT_MAX_NUM_SEQS="${STUDENT_MAX_NUM_SEQS:-16}"
 STUDENT_MAX_NUM_BATCHED_TOKENS="${STUDENT_MAX_NUM_BATCHED_TOKENS:-32000}"
 STUDENT_GPU_MEMORY_UTILIZATION="${STUDENT_GPU_MEMORY_UTILIZATION:-0.75}"
-TEACHER_MAX_MODEL_LEN="${TEACHER_MAX_MODEL_LEN:-12480}"
+TEACHER_MAX_MODEL_LEN="${TEACHER_MAX_MODEL_LEN:-16480}"
 TEACHER_MAX_NUM_SEQS="${TEACHER_MAX_NUM_SEQS:-48}"
 TEACHER_MAX_NUM_BATCHED_TOKENS="${TEACHER_MAX_NUM_BATCHED_TOKENS:-15000}"
 TEACHER_GPU_MEMORY_UTILIZATION="${TEACHER_GPU_MEMORY_UTILIZATION:-0.75}"
@@ -98,6 +98,7 @@ python3 -m verl.trainer.main_ppo \
     data.train_max_samples=-1 \
     \
     actor_rollout_ref.model.path="${STUDENT_MODEL}" \
+    actor_rollout_ref.model.use_shm=${STUDENT_MODEL_USE_SHM} \
     actor_rollout_ref.model.enable_thinking=true \
     actor_rollout_ref.model.use_remove_padding=true \
     actor_rollout_ref.model.enable_gradient_checkpointing=true \

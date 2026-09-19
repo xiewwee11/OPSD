@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Parameter guide: README_sample_token_reverse_kl.md
+# Feature guide: README_sample_token_reverse_kl_features.md
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
 
@@ -30,6 +33,16 @@ THINKING_TAG="s-${STUDENT_ENABLE_THINKING}_t-${TEACHER_ENABLE_THINKING}"
 #        receives the latest Student weights once a complete epoch finishes.
 TEACHER_UPDATE_MODE="${TEACHER_UPDATE_MODE:-fixed}"
 TEACHER_UPDATE_INTERVAL_EPOCHS="${TEACHER_UPDATE_INTERVAL_EPOCHS:-1}"
+if [[ -z "${TEACHER_UPDATE_LR_MULTIPLIER+x}" ]]; then
+    # An epoch-refreshed Teacher tracks a progressively more capable Student.
+    # Decay the actor LR after every successful refresh; a fixed Teacher must
+    # retain 1.0 because the current config rejects decay in fixed mode.
+    if [[ "${TEACHER_UPDATE_MODE}" == "epoch" ]]; then
+        TEACHER_UPDATE_LR_MULTIPLIER=0.5
+    else
+        TEACHER_UPDATE_LR_MULTIPLIER=1.0
+    fi
+fi
 
 
 TRAIN_FILE="${TRAIN_FILE:-/mnt/data/user_workspace/xieweiwei/OPD/verl/limo_sparse.parquet}"
@@ -46,34 +59,29 @@ mkdir -p "${OUTPUT_DIR}" "${LOG_DIR}"
 # Training
 # ============================================================
 
-# Four prompts per Student H100. With 690 samples this gives about 29
-# optimizer steps per epoch and remains divisible by all 6 actor ranks.
+# Five prompts per Student H100. With 725 rows and drop_last=true, this gives
+# 24 optimizer steps per epoch and remains divisible by all 6 actor ranks.
 TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-30}"
 PPO_MINI_BATCH_SIZE="${PPO_MINI_BATCH_SIZE:-30}"
 
-BRIDGE_CURRICULUM="${BRIDGE_CURRICULUM:-true}"
 BRIDGE_SIZE="${BRIDGE_SIZE:-6}"
 CURRICULUM_EMA_ALPHA="${CURRICULUM_EMA_ALPHA:-0.2}"
+# Set to bridge to restore the previous sorted 6-18-6 allocation.
+CURRICULUM_SAMPLING_STRATEGY="${CURRICULUM_SAMPLING_STRATEGY:-softmax_without_replacement}"
+CURRICULUM_SAMPLING_TEMPERATURE="${CURRICULUM_SAMPLING_TEMPERATURE:-0.8}"
 
 DYNAMIC_DAG_PROMPT="${DYNAMIC_DAG_PROMPT:-true}"
 DAG_PROMPT_SELECTOR_MAX_TOKENS="${DAG_PROMPT_SELECTOR_MAX_TOKENS:-256}"
+DAG_PROMPT_SELECTOR_LOOKAHEAD_HOPS="${DAG_PROMPT_SELECTOR_LOOKAHEAD_HOPS:-1}"
 DAG_PROMPT_SELECTOR_MAX_RETRIES="${DAG_PROMPT_SELECTOR_MAX_RETRIES:-2}"
-
-if [[ -z "${DATA_SHUFFLE+x}" ]]; then
-    if [[ "${BRIDGE_CURRICULUM}" == "true" ]]; then
-        DATA_SHUFFLE=false
-    else
-        DATA_SHUFFLE=true
-    fi
-fi
 
 # Allows better dynamic packing on 80G H100.
 PPO_MAX_TOKEN_LEN_PER_GPU="${PPO_MAX_TOKEN_LEN_PER_GPU:-28000}"
 
-ACTOR_LR="${ACTOR_LR:-5e-6}"
-TOTAL_EPOCHS="${TOTAL_EPOCHS:-6}"
+ACTOR_LR="${ACTOR_LR:-3e-6}"
+TOTAL_EPOCHS="${TOTAL_EPOCHS:-3}"
 
-# Approximately one checkpoint per 690-question epoch at batch size 24.
+# One checkpoint per 725-row epoch at batch size 30 with drop_last=true.
 SAVE_FREQ="${SAVE_FREQ:-24}"
 
 # ============================================================
@@ -81,6 +89,10 @@ SAVE_FREQ="${SAVE_FREQ:-24}"
 # ============================================================
 
 MAX_RESPONSE_LENGTH="${MAX_RESPONSE_LENGTH:-12288}"
+# Student response sampling/scoring and Teacher scoring temperatures. Teacher
+# continuation generation remains explicitly greedy in continuation.py.
+STUDENT_TEMPERATURE="${STUDENT_TEMPERATURE:-1.0}"
+TEACHER_TEMPERATURE="${TEACHER_TEMPERATURE:-1.0}"
 STUDENT_MAX_MODEL_LEN="${STUDENT_MAX_MODEL_LEN:-16480}"
 
 ROLLOUT_N="${ROLLOUT_N:-1}"
@@ -88,7 +100,7 @@ ROLLOUT_TP="${ROLLOUT_TP:-1}"
 ROLLOUT_DP="${ROLLOUT_DP:-1}"
 ROLLOUT_PP="${ROLLOUT_PP:-1}"
 
-# 24 prompts / 6 rollout replicas = 4 initial rollouts per replica. Extra
+# 30 prompts / 6 rollout replicas = 5 initial rollouts per replica. Extra
 # scheduler slots absorb Student prompt-scoring requests for Teacher branches.
 STUDENT_MAX_NUM_SEQS="${STUDENT_MAX_NUM_SEQS:-12}"
 STUDENT_MAX_NUM_BATCHED_TOKENS="${STUDENT_MAX_NUM_BATCHED_TOKENS:-35000}"
@@ -109,7 +121,12 @@ AGENT_NUM_WORKERS="${AGENT_NUM_WORKERS:-8}"
 # 48 scheduler slots each, and all triggers are retained rather than dropped.
 CONTINUATION_TRIGGER_THRESHOLD="${CONTINUATION_TRIGGER_THRESHOLD:-2}"
 CONTINUATION_MAX_TOKENS="${CONTINUATION_MAX_TOKENS:-8}"
-CONTINUATION_WEIGHT_PEAK_NLL="${CONTINUATION_WEIGHT_PEAK_NLL:-2.5}"
+# Keep the legacy variable as a shared fallback so existing launch commands
+# retain their behavior.  The two beta values independently place the peak of
+# w=(NLL/beta)*exp(1-NLL/beta) for teacher-preferred (positive gap) and
+# student-preferred (negative gap) continuation branches.
+CONTINUATION_POSITIVE_BETA="${CONTINUATION_POSITIVE_BETA:-1.0}"
+CONTINUATION_NEGATIVE_BETA="${CONTINUATION_NEGATIVE_BETA:-2.5}"
 CONTINUATION_MAX_IN_FLIGHT="${CONTINUATION_MAX_IN_FLIGHT:-12}"
 CONTINUATION_PROMPT_SCORE_MAX_RETRIES="${CONTINUATION_PROMPT_SCORE_MAX_RETRIES:-1}"
 
@@ -136,14 +153,17 @@ python3 -m verl.trainer.main_ppo \
     data.train_files="${TRAIN_FILE}" \
     data.val_files="${VAL_FILE}" \
     data.prompt_key=prompt \
-    +data.bridge_curriculum.enabled=${BRIDGE_CURRICULUM} \
+    +data.bridge_curriculum.enabled=true \
     +data.bridge_curriculum.batch_size=${TRAIN_BATCH_SIZE} \
     +data.bridge_curriculum.bridge_size=${BRIDGE_SIZE} \
     +data.bridge_curriculum.ema_alpha=${CURRICULUM_EMA_ALPHA} \
     +data.bridge_curriculum.seed=42 \
+    +data.bridge_curriculum.strategy=${CURRICULUM_SAMPLING_STRATEGY} \
+    +data.bridge_curriculum.temperature=${CURRICULUM_SAMPLING_TEMPERATURE} \
     +data.teacher_prompt_selector.enabled=${DYNAMIC_DAG_PROMPT} \
     +data.teacher_prompt_selector.class_path=verl.experimental.teacher_loop.dag_prompt_selector.StudentVllmDagPrefixSelector \
     +data.teacher_prompt_selector.max_tokens=${DAG_PROMPT_SELECTOR_MAX_TOKENS} \
+    +data.teacher_prompt_selector.lookahead_hops=${DAG_PROMPT_SELECTOR_LOOKAHEAD_HOPS} \
     +data.teacher_prompt_selector.max_retries=${DAG_PROMPT_SELECTOR_MAX_RETRIES} \
     +data.teacher_prompt_selector.enable_thinking=false \
     data.train_batch_size=${TRAIN_BATCH_SIZE} \
@@ -154,7 +174,7 @@ python3 -m verl.trainer.main_ppo \
     data.max_response_length=${MAX_RESPONSE_LENGTH} \
     data.filter_overlong_prompts=true \
     data.truncation=error \
-    data.shuffle=${DATA_SHUFFLE} \
+    data.shuffle=false \
     data.seed=42 \
     data.dataloader_num_workers=6 \
     data.train_max_samples=-1 \
@@ -196,7 +216,8 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.rollout.prompt_length=2048 \
     actor_rollout_ref.rollout.response_length=${MAX_RESPONSE_LENGTH} \
     actor_rollout_ref.rollout.max_model_len=${STUDENT_MAX_MODEL_LEN} \
-    actor_rollout_ref.rollout.temperature=1.0 \
+    actor_rollout_ref.rollout.temperature=${STUDENT_TEMPERATURE} \
+    actor_rollout_ref.rollout.prompt_logprob_temperature=${STUDENT_TEMPERATURE} \
     actor_rollout_ref.rollout.top_p=1.0 \
     actor_rollout_ref.rollout.top_k=-1 \
     actor_rollout_ref.rollout.n=${ROLLOUT_N} \
@@ -221,10 +242,12 @@ python3 -m verl.trainer.main_ppo \
     distillation.sync_teacher_weights=false \
     distillation.teacher_update_mode=${TEACHER_UPDATE_MODE} \
     distillation.teacher_update_interval_epochs=${TEACHER_UPDATE_INTERVAL_EPOCHS} \
+    distillation.teacher_update_lr_multiplier=${TEACHER_UPDATE_LR_MULTIPLIER} \
     distillation.continuation.enabled=true \
     distillation.continuation.trigger_threshold=${CONTINUATION_TRIGGER_THRESHOLD} \
     distillation.continuation.max_tokens=${CONTINUATION_MAX_TOKENS} \
-    distillation.continuation.weight_peak_nll=${CONTINUATION_WEIGHT_PEAK_NLL} \
+    distillation.continuation.positive_beta=${CONTINUATION_POSITIVE_BETA} \
+    distillation.continuation.negative_beta=${CONTINUATION_NEGATIVE_BETA} \
     distillation.continuation.max_in_flight=${CONTINUATION_MAX_IN_FLIGHT} \
     distillation.continuation.prompt_score_max_retries=${CONTINUATION_PROMPT_SCORE_MAX_RETRIES} \
     distillation.n_gpus_per_node=2 \
@@ -244,7 +267,8 @@ python3 -m verl.trainer.main_ppo \
     distillation.teacher_models.teacher_model.inference.tensor_model_parallel_size=${TEACHER_TP} \
     distillation.teacher_models.teacher_model.inference.data_parallel_size=${TEACHER_DP} \
     +distillation.teacher_models.teacher_model.inference.pipeline_model_parallel_size=${TEACHER_PP} \
-    distillation.teacher_models.teacher_model.inference.temperature=1.0 \
+    distillation.teacher_models.teacher_model.inference.temperature=${TEACHER_TEMPERATURE} \
+    distillation.teacher_models.teacher_model.inference.prompt_logprob_temperature=${TEACHER_TEMPERATURE} \
     distillation.teacher_models.teacher_model.inference.max_model_len=${TEACHER_MAX_MODEL_LEN} \
     distillation.teacher_models.teacher_model.inference.gpu_memory_utilization=${TEACHER_GPU_MEMORY_UTILIZATION} \
     distillation.teacher_models.teacher_model.inference.max_num_batched_tokens=${TEACHER_MAX_NUM_BATCHED_TOKENS} \
