@@ -16,6 +16,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import os
 import time
 import uuid
@@ -55,6 +56,7 @@ from verl.workers.rollout.vllm_rollout.utils import (
     VLLM_LORA_INT_ID,
     VLLM_LORA_NAME,
     VLLM_LORA_PATH,
+    VLLM_PROMPT_LOGPROB_TEMPERATURE_ENV,
     SuppressSignalInThread,
     build_cli_args_from_config,
     build_mtp_speculative_config,
@@ -172,6 +174,9 @@ class vLLMHttpServer:
         self.config = self._init_config(config)
         self.model_config = self._init_model_config(model_config)
         self._validate_configs()
+        # vLLM workers are subprocesses, so pass the server-level prompt
+        # scoring temperature through the environment before engine startup.
+        os.environ[VLLM_PROMPT_LOGPROB_TEMPERATURE_ENV] = str(self.config.prompt_logprob_temperature)
 
         if self.config.full_determinism:
             from verl.workers.engine.utils import enable_full_determinism
@@ -630,6 +635,29 @@ class vLLMHttpServer:
         assert 1 <= max_tokens <= max_possible_tokens, (
             f"max_tokens {max_tokens} not in valid range [1, {max_possible_tokens}]"
         )
+        requested_prompt_temperature = sampling_params.pop("prompt_logprob_temperature", None)
+        if requested_prompt_temperature is not None:
+            if (
+                isinstance(requested_prompt_temperature, bool)
+                or not math.isfinite(requested_prompt_temperature)
+                or requested_prompt_temperature <= 0
+            ):
+                raise ValueError(
+                    "prompt_logprob_temperature must be a finite positive number, "
+                    f"got {requested_prompt_temperature}."
+                )
+            if not math.isclose(
+                requested_prompt_temperature,
+                self.config.prompt_logprob_temperature,
+                rel_tol=0.0,
+                abs_tol=1e-12,
+            ):
+                raise ValueError(
+                    "Per-request prompt_logprob_temperature must match the vLLM server configuration: "
+                    f"request={requested_prompt_temperature}, "
+                    f"server={self.config.prompt_logprob_temperature}."
+                )
+
         requested_logprobs = sampling_params.pop("logprobs", False)
         if isinstance(requested_logprobs, bool):
             sampling_params["logprobs"] = 0 if requested_logprobs else None

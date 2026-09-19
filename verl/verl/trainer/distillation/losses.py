@@ -117,14 +117,22 @@ def _get_continuation_advantages(
     data: TensorDict,
     response_mask: torch.Tensor,
     loss_max_clamp: Optional[float] = None,
+    global_batch_info: Optional[dict[str, Any]] = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
-    """Apply detached continuation weights before optional reward clamping."""
+    """Apply detached continuation weights and report the actual PG signal distribution."""
     advantages = -distillation_losses.detach()
     weights = data.get("distillation_token_weights")
     if weights is None:
+        unclamped_advantages = advantages
         if loss_max_clamp is not None:
-            advantages = advantages.clamp(min=-loss_max_clamp, max=loss_max_clamp)
-        return advantages, {}
+            advantages = unclamped_advantages.clamp(min=-loss_max_clamp, max=loss_max_clamp)
+        return advantages, _compute_advantage_distribution_metrics(
+            unclamped_advantages=unclamped_advantages,
+            clamped_advantages=advantages,
+            response_mask=response_mask,
+            loss_max_clamp=loss_max_clamp,
+            global_batch_info=global_batch_info,
+        )
 
     if weights.is_nested:
         weights = weights.to_padded_tensor(1.0, output_size=tuple(distillation_losses.shape))
@@ -136,7 +144,8 @@ def _get_continuation_advantages(
         )
     if not torch.isfinite(weights).all() or (weights < 0).any():
         raise ValueError("distillation_token_weights must be finite and non-negative.")
-    advantages = weights.detach() * advantages
+    unclamped_advantages = weights.detach() * advantages
+    advantages = unclamped_advantages
     if loss_max_clamp is not None:
         advantages = advantages.clamp(min=-loss_max_clamp, max=loss_max_clamp)
 
@@ -198,7 +207,92 @@ def _get_continuation_advantages(
         "distillation/continuation_weight_mean": (stats[:, WEIGHT_SUM].sum() / valid_denominator).item(),
         "distillation/continuation_elapsed_seconds": stats[:, ELAPSED_SECONDS].mean().item(),
     }
+    metrics.update(
+        _compute_advantage_distribution_metrics(
+            unclamped_advantages=unclamped_advantages,
+            clamped_advantages=advantages,
+            response_mask=response_mask,
+            loss_max_clamp=loss_max_clamp,
+            global_batch_info=global_batch_info,
+        )
+    )
     return advantages, metrics
+
+
+def _compute_advantage_distribution_metrics(
+    *,
+    unclamped_advantages: torch.Tensor,
+    clamped_advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_max_clamp: Optional[float],
+    global_batch_info: Optional[dict[str, Any]],
+) -> dict[str, Metric]:
+    """Report additive token statistics before and after advantage clamping.
+
+    The mean-like values use the same global token denominator as the loss. If
+    token masking is enabled, the FSDP post-backward hook subsequently changes
+    that denominator to the global kept-token count together with the loss.
+    """
+    response_mask = response_mask.bool()
+    if response_mask.shape != unclamped_advantages.shape or clamped_advantages.shape != unclamped_advantages.shape:
+        raise ValueError(
+            "Advantage statistics require response-aligned tensors, got "
+            f"unclamped={tuple(unclamped_advantages.shape)}, clamped={tuple(clamped_advantages.shape)}, "
+            f"mask={tuple(response_mask.shape)}."
+        )
+
+    aggregation_info = dict(global_batch_info or {})
+    if not aggregation_info:
+        aggregation_info = {
+            "dp_size": 1,
+            "batch_num_tokens": response_mask.sum().item(),
+        }
+
+    abs_unclamped = unclamped_advantages.abs()
+    abs_clamped = clamped_advantages.abs()
+    if loss_max_clamp is None:
+        clamp_hits = torch.zeros_like(response_mask)
+        clamp_excess = torch.zeros_like(unclamped_advantages)
+    else:
+        clamp_hits = abs_unclamped > loss_max_clamp
+        clamp_excess = (abs_unclamped - loss_max_clamp).clamp_min(0.0)
+
+    def token_mean(values: torch.Tensor) -> torch.Tensor:
+        return agg_loss(
+            loss_mat=values,
+            loss_mask=response_mask,
+            loss_agg_mode="token-mean",
+            **aggregation_info,
+        )
+
+    valid_advantages = unclamped_advantages[response_mask]
+    max_abs = valid_advantages.abs().max() if valid_advantages.numel() else unclamped_advantages.new_zeros(())
+    return {
+        "distillation/advantage_abs_mean": Metric(AggregationType.SUM, token_mean(abs_unclamped)),
+        "distillation/advantage_clamped_abs_mean": Metric(AggregationType.SUM, token_mean(abs_clamped)),
+        "distillation/advantage_signed_mean": Metric(AggregationType.SUM, token_mean(unclamped_advantages)),
+        "distillation/advantage_sq_mean": Metric(
+            AggregationType.SUM, token_mean(unclamped_advantages.square())
+        ),
+        "distillation/advantage_positive_ratio": Metric(
+            AggregationType.SUM, token_mean((unclamped_advantages > 0).to(unclamped_advantages.dtype))
+        ),
+        "distillation/advantage_clamp_fraction": Metric(
+            AggregationType.SUM, token_mean(clamp_hits.to(unclamped_advantages.dtype))
+        ),
+        "distillation/advantage_positive_clamp_fraction": Metric(
+            AggregationType.SUM,
+            token_mean((clamp_hits & (unclamped_advantages > 0)).to(unclamped_advantages.dtype)),
+        ),
+        "distillation/advantage_negative_clamp_fraction": Metric(
+            AggregationType.SUM,
+            token_mean((clamp_hits & (unclamped_advantages < 0)).to(unclamped_advantages.dtype)),
+        ),
+        "distillation/advantage_clamp_excess_abs_mean": Metric(
+            AggregationType.SUM, token_mean(clamp_excess)
+        ),
+        "distillation/advantage_max_abs": Metric(AggregationType.MAX, max_abs),
+    }
 
 
 def compute_distillation_loss_range(
@@ -359,6 +453,19 @@ def distillation_loss(
     if response_mask.is_nested:
         response_mask = response_mask.to_padded_tensor(False)
 
+    # For k1, ``distillation_losses`` is the signed per-token Student/Teacher
+    # log-probability gap.  Keep the historical ``abs_loss`` name aligned with
+    # the tokens that actually enter the optimization objective.  The raw
+    # pre-mask value remains available separately for distribution monitoring.
+    if loss_config.loss_mode == "k1":
+        raw_abs_loss = agg_loss(
+            loss_mat=distillation_losses.detach().abs(),
+            loss_mask=response_mask,
+            loss_agg_mode="token-mean",
+            **config.global_batch_info,
+        )
+        distillation_metrics["distillation/raw_abs_loss"] = Metric(AggregationType.SUM, raw_abs_loss)
+
     if loss_config.token_mask.mode != "none":
         response_mask = response_mask.bool()
         effective_response_mask = compute_token_keep_mask(
@@ -372,6 +479,36 @@ def distillation_loss(
         # micro-batches and DP ranks. The final logger reduces each list to its batch mean.
         distillation_metrics.update(compute_token_mask_metrics(response_mask, effective_response_mask))
         response_mask = effective_response_mask
+
+    if loss_config.loss_mode == "k1":
+        # These are global-token-mean contributions.  For a masked FSDP batch,
+        # apply_token_mask_batch_normalization later replaces the original
+        # response-token denominator with the global kept-token denominator.
+        kept_abs_loss = agg_loss(
+            loss_mat=distillation_losses.detach().abs(),
+            loss_mask=response_mask,
+            loss_agg_mode="token-mean",
+            **config.global_batch_info,
+        )
+        kept_signed_gap = agg_loss(
+            loss_mat=distillation_losses.detach(),
+            loss_mask=response_mask,
+            loss_agg_mode="token-mean",
+            **config.global_batch_info,
+        )
+        kept_positive_gap_ratio = agg_loss(
+            loss_mat=(distillation_losses.detach() > 0).to(distillation_losses.dtype),
+            loss_mask=response_mask,
+            loss_agg_mode="token-mean",
+            **config.global_batch_info,
+        )
+        distillation_metrics.update(
+            {
+                "distillation/abs_loss": Metric(AggregationType.SUM, kept_abs_loss),
+                "distillation/kept_signed_gap_mean": Metric(AggregationType.SUM, kept_signed_gap),
+                "distillation/kept_positive_gap_ratio": Metric(AggregationType.SUM, kept_positive_gap_ratio),
+            }
+        )
 
     if loss_config.use_policy_gradient:
         # Use negative distillation loss as reward, as done by https://thinkingmachines.ai/blog/on-policy-distillation/.
@@ -388,6 +525,7 @@ def distillation_loss(
             data=data,
             response_mask=response_mask,
             loss_max_clamp=loss_config.loss_max_clamp,
+            global_batch_info=config.global_batch_info,
         )
         distillation_loss, pg_metrics = policy_loss_fn(
             old_log_prob=old_log_prob,
@@ -720,11 +858,4 @@ def compute_distillation_loss_reverse_kl_estimator(
         kl_penalty=loss_config.loss_mode,
     )
 
-    # Since k1 can be negative, log the mean absolute loss over valid response tokens.
-    metrics = {
-        "distillation/abs_loss": Metric(
-            AggregationType.MEAN,
-            distillation_losses[response_mask_bool].abs().mean(),
-        ),
-    }
-    return distillation_losses, metrics
+    return distillation_losses, {}

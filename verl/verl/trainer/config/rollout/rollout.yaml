@@ -92,6 +92,10 @@ enable_prefix_caching: True
 # logprobs mode for rollout logprobs
 logprobs_mode: processed_logprobs
 
+# Temperature used by vLLM when scoring existing prompt tokens. Unlike the
+# sampling temperature above, stock vLLM does not apply this automatically.
+prompt_logprob_temperature: 1.0
+
 # scheduling policy for vllm rollout
 scheduling_policy: fcfs
 

@@ -303,6 +303,7 @@ actor_rollout_ref:
     enable_chunked_prefill: true
     enable_prefix_caching: true
     logprobs_mode: processed_logprobs
+    prompt_logprob_temperature: 1.0
     scheduling_policy: fcfs
     load_format: dummy
     layered_summon: false
@@ -867,6 +868,8 @@ distillation:
     trigger_threshold: 2.0
     max_tokens: 8
     weight_peak_nll: 2.5
+    positive_beta: null
+    negative_beta: null
     max_in_flight: 32
     prompt_score_max_retries: 1
   distillation_loss:
@@ -934,6 +937,7 @@ distillation:
         prompt_length: ${oc.select:actor_rollout_ref.rollout.prompt_length}
         response_length: ${oc.select:actor_rollout_ref.rollout.response_length}
         temperature: ${oc.select:actor_rollout_ref.rollout.temperature}
+        prompt_logprob_temperature: ${oc.select:actor_rollout_ref.rollout.prompt_logprob_temperature,1.0}
   teacher_key: data_source
 trainer:
   balance_batch: true
@@ -945,7 +949,6 @@ trainer:
   - console
   - wandb
   log_val_generations: 0
-  rollout_data_dir: null
   validation_data_dir: null
   nnodes: 1
   n_gpus_per_node: 8

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from dataclasses import is_dataclass
 from typing import Any, Optional
 
@@ -92,8 +93,14 @@ def _validate_teacher_continuation_config(config: DictConfig) -> None:
         raise ValueError("Teacher continuation currently supports exactly one Teacher configuration.")
     if loss.loss_mode != "k1" or not loss.use_policy_gradient:
         raise ValueError("Teacher continuation requires sampled-token k1 policy-gradient distillation.")
-    if rollout.temperature != 1.0:
-        raise ValueError("Teacher continuation requires actor_rollout_ref.rollout.temperature=1.0.")
+    if isinstance(rollout.temperature, bool) or not math.isfinite(rollout.temperature) or rollout.temperature <= 0:
+        raise ValueError("Teacher continuation requires a finite positive rollout temperature.")
+    student_prompt_temperature = rollout.get("prompt_logprob_temperature", 1.0)
+    if not math.isclose(student_prompt_temperature, rollout.temperature, rel_tol=0.0, abs_tol=1e-12):
+        raise ValueError(
+            "Teacher continuation requires actor rollout and Student prompt-logprob temperatures to match, "
+            f"got temperature={rollout.temperature} and prompt_logprob_temperature={student_prompt_temperature}."
+        )
     if rollout.top_p != 1.0 or rollout.top_k != -1:
         raise ValueError("Teacher continuation requires the complete rollout distribution (top_p=1.0, top_k=-1).")
     if not rollout.calculate_log_probs:
@@ -118,8 +125,19 @@ def _validate_teacher_continuation_config(config: DictConfig) -> None:
     teacher_inference = teacher_model.inference
     if teacher_inference.name != "vllm":
         raise ValueError("Dedicated Teacher continuation currently requires a vLLM Teacher inference engine.")
-    if teacher_inference.temperature != 1.0:
-        raise ValueError("Dedicated Teacher continuation requires Teacher inference temperature=1.0.")
+    teacher_prompt_temperature = teacher_inference.get("prompt_logprob_temperature", 1.0)
+    if (
+        isinstance(teacher_inference.temperature, bool)
+        or not math.isfinite(teacher_inference.temperature)
+        or teacher_inference.temperature <= 0
+    ):
+        raise ValueError("Dedicated Teacher continuation requires a finite positive Teacher temperature.")
+    if not math.isclose(teacher_prompt_temperature, teacher_inference.temperature, rel_tol=0.0, abs_tol=1e-12):
+        raise ValueError(
+            "Dedicated Teacher continuation requires its Teacher scoring temperatures to match, "
+            f"got Teacher prompt_logprob_temperature={teacher_prompt_temperature} "
+            f"and inference.temperature={teacher_inference.temperature}."
+        )
     if not teacher_inference.enable_prefix_caching:
         raise ValueError("Dedicated Teacher continuation requires Teacher inference prefix caching.")
     if teacher_inference.max_model_len is None:
@@ -226,21 +244,33 @@ def validate_config(
     actor_config.validate(n_gpus, config.data.train_batch_size, config.actor_rollout_ref.model)
 
     token_mask_config = config.get("distillation", {}).get("distillation_loss", {}).get("token_mask", {})
-    if token_mask_config.get("mode", "none") != "none":
+    token_mask_mode = token_mask_config.get("mode", "none")
+    if token_mask_mode != "none":
         distillation_loss_config = config.distillation.distillation_loss
-        if distillation_loss_config.loss_mode != "forward_kl_topk":
-            raise ValueError("Distillation token masking currently supports only loss_mode='forward_kl_topk'.")
-        if distillation_loss_config.use_policy_gradient or distillation_loss_config.use_task_rewards:
-            raise ValueError(
-                "Distillation token masking requires direct distillation with "
-                "use_policy_gradient=False and use_task_rewards=False."
-            )
+        if token_mask_mode == "abs_log_prob_gap_min":
+            if (
+                distillation_loss_config.loss_mode != "k1"
+                or not distillation_loss_config.use_policy_gradient
+                or distillation_loss_config.use_task_rewards
+            ):
+                raise ValueError(
+                    "token_mask.mode='abs_log_prob_gap_min' requires loss_mode='k1', "
+                    "use_policy_gradient=True, and use_task_rewards=False."
+                )
+        else:
+            if distillation_loss_config.loss_mode != "forward_kl_topk":
+                raise ValueError("KL-based distillation token masking requires loss_mode='forward_kl_topk'.")
+            if distillation_loss_config.use_policy_gradient or distillation_loss_config.use_task_rewards:
+                raise ValueError(
+                    "KL-based distillation token masking requires direct distillation with "
+                    "use_policy_gradient=False and use_task_rewards=False."
+                )
         if actor_config.strategy not in {"fsdp", "fsdp2"}:
             raise ValueError("Distillation token masking currently supports only FSDP/FSDP2 actors.")
         if actor_config.loss_agg_mode != "token-mean":
             raise ValueError("Distillation token masking currently requires actor.loss_agg_mode='token-mean'.")
         if (
-            token_mask_config.get("mode") == "kl_threshold_and_teacher_undercoverage"
+            token_mask_mode == "kl_threshold_and_teacher_undercoverage"
             and actor_config.use_fused_kernels
         ):
             raise ValueError(

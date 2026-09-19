@@ -33,7 +33,10 @@ continuation:
   enabled: false
   trigger_threshold: 2.0
   max_tokens: 8
+  # Legacy fallback used when the sign-specific beta is null.
   weight_peak_nll: 2.5
+  positive_beta: null
+  negative_beta: null
   max_in_flight: 32
   prompt_score_max_retries: 1
 
@@ -91,10 +94,12 @@ distillation_loss:
     _target_: verl.workers.config.DistillationTokenMaskConfig
 
     # Token-mask strategy. Supported values: none, kl_threshold,
-    # kl_threshold_and_teacher_undercoverage.
+    # abs_log_prob_gap_min, kl_threshold_and_teacher_undercoverage.
     mode: none
 
-    # KL threshold for KL-based modes. Tokens at or above this value satisfy the KL mask condition.
+    # Mode-specific threshold. KL modes compare the absolute per-token loss to
+    # the cutoff. In abs_log_prob_gap_min mode, tokens whose absolute per-token
+    # Student/Teacher log-prob difference is at or below this value are excluded.
     threshold: null
 
     # Number of highest-ranked teacher tokens used to compute teacher undercoverage mass.
@@ -188,6 +193,7 @@ teacher_models:
       prompt_length: ${oc.select:actor_rollout_ref.rollout.prompt_length}
       response_length: ${oc.select:actor_rollout_ref.rollout.response_length}
       temperature: ${oc.select:actor_rollout_ref.rollout.temperature}
+      prompt_logprob_temperature: ${oc.select:actor_rollout_ref.rollout.prompt_logprob_temperature,1.0}
 
 # Key to route examples to the appropriate teacher model in multi-teacher setups. Should correspond to a field in the data proto, e.g., task.
 teacher_key: data_source

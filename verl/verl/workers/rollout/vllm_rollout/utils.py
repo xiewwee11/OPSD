@@ -14,6 +14,7 @@
 import ctypes
 import json
 import logging
+import math
 import os
 import platform
 import signal
@@ -39,8 +40,56 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 VLLM_LORA_INT_ID = 123
 VLLM_LORA_NAME = "123"
 VLLM_LORA_PATH = "simon_lora_path"
+VLLM_PROMPT_LOGPROB_TEMPERATURE_ENV = "VERL_VLLM_PROMPT_LOGPROB_TEMPERATURE"
 
 VLLM_ASCEND_REQUIRED_ENV_VARS = {"VLLM_ALL2ALL_BACKEND": "flashinfer_all2allv", "VLLM_ASCEND_ENABLE_NZ": "0"}
+
+
+def patch_vllm_prompt_logprob_temperature(model_runner: Any, temperature: float) -> None:
+    """Apply temperature only to vLLM's existing-token prompt scorer.
+
+    vLLM V1 computes prompt log probabilities in
+    ``GPUModelRunner._get_prompt_logprobs_dict`` without running sampling
+    processors. Wrap that method so the logits it obtains are divided by the
+    configured prompt temperature, while normal decode logits are untouched.
+    """
+    if isinstance(temperature, bool) or not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError(f"prompt logprob temperature must be finite and positive, got {temperature}.")
+
+    original_attr = "_verl_original_get_prompt_logprobs_dict"
+    original = getattr(model_runner, original_attr, None)
+    if original is None:
+        original = getattr(model_runner, "_get_prompt_logprobs_dict", None)
+        if original is None:
+            if temperature == 1.0:
+                return
+            raise RuntimeError(
+                "This vLLM model runner does not expose _get_prompt_logprobs_dict; "
+                "cannot apply prompt_logprob_temperature."
+            )
+        setattr(model_runner, original_attr, original)
+
+    if temperature == 1.0:
+        model_runner._get_prompt_logprobs_dict = original
+        model_runner._verl_prompt_logprob_temperature = temperature
+        return
+
+    def get_prompt_logprobs_at_temperature(runner, *args, **kwargs):
+        model = runner.model
+        original_compute_logits = model.compute_logits
+
+        def compute_scaled_logits(_model, *model_args, **model_kwargs):
+            logits = original_compute_logits(*model_args, **model_kwargs)
+            return logits.div_(temperature)
+
+        model.compute_logits = MethodType(compute_scaled_logits, model)
+        try:
+            return original(*args, **kwargs)
+        finally:
+            model.compute_logits = original_compute_logits
+
+    model_runner._get_prompt_logprobs_dict = MethodType(get_prompt_logprobs_at_temperature, model_runner)
+    model_runner._verl_prompt_logprob_temperature = temperature
 
 
 def _resolve_vllm_weight_sync_local_rank(worker_local_rank: int, parallel_config: Any) -> int:
@@ -147,6 +196,7 @@ class vLLMColocateWorkerExtension:
     Feature support:
     1. LoRA
     2. Online FP8 quantization
+    3. Temperature-scaled prompt log probabilities
     """
 
     def __new__(cls, **kwargs):
@@ -233,6 +283,8 @@ class vLLMColocateWorkerExtension:
                 yield self._get_drafter_model(), draft_cfg
 
     def monkey_patch_model(self, vocab_size: int):
+        temperature = float(os.environ.get(VLLM_PROMPT_LOGPROB_TEMPERATURE_ENV, "1.0"))
+        patch_vllm_prompt_logprob_temperature(self.model_runner, temperature)
         for model in self._iter_all_models():
             # patch compute_logits to avoid sampling OOV token
             monkey_patch_compute_logits(model, vocab_size)

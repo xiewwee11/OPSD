@@ -18,7 +18,36 @@ import random
 from collections import defaultdict
 from typing import Any, Iterator
 
+import torch
 from torch.utils.data import Sampler
+
+
+BRIDGE_STRATEGY = "bridge"
+SOFTMAX_WITHOUT_REPLACEMENT_STRATEGY = "softmax_without_replacement"
+SUPPORTED_STRATEGIES = {BRIDGE_STRATEGY, SOFTMAX_WITHOUT_REPLACEMENT_STRATEGY}
+
+
+def build_softmax_order(scores: list[float], temperature: float, seed: int) -> list[int]:
+    """Sample a reproducible softmax-weighted permutation with the Gumbel-top-k trick."""
+    if temperature <= 0:
+        raise ValueError(f"temperature must be positive, got {temperature}.")
+    if not scores:
+        return []
+
+    score_tensor = torch.tensor(scores, dtype=torch.float64)
+    if not torch.isfinite(score_tensor).all():
+        raise ValueError("Every curriculum score must be finite.")
+
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(seed)
+    uniform = torch.rand(len(scores), generator=generator, dtype=torch.float64)
+    uniform.clamp_min_(torch.finfo(uniform.dtype).tiny)
+    gumbel_noise = -torch.log(-torch.log(uniform))
+
+    # Sorting score / temperature + Gumbel noise is exactly a sequential
+    # softmax draw without replacement (a Plackett-Luce permutation).
+    ranking_scores = score_tensor / temperature + gumbel_noise
+    return torch.argsort(ranking_scores, descending=True).tolist()
 
 
 def build_bridge_order(sorted_indices: list[int], batch_size: int, bridge_size: int) -> list[int]:
@@ -44,7 +73,7 @@ def build_bridge_order(sorted_indices: list[int], batch_size: int, bridge_size: 
 
 
 class BridgeCurriculumSampler(Sampler[int]):
-    """Order each epoch from easy to hard using 6-18-6 bridge batches."""
+    """Build each epoch with either bridge batches or softmax-weighted sampling."""
 
     def __init__(self, dataset: Any, config: Any) -> None:
         self.dataset = dataset
@@ -52,8 +81,18 @@ class BridgeCurriculumSampler(Sampler[int]):
         self.bridge_size = int(config.get("bridge_size", 6))
         self.ema_alpha = float(config.get("ema_alpha", 0.2))
         self.seed = int(config.get("seed", 42))
+        self.strategy = str(config.get("strategy", BRIDGE_STRATEGY))
+        self.temperature = float(config.get("temperature", 1.0))
+        if self.batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {self.batch_size}.")
         if not 0 <= self.ema_alpha <= 1:
             raise ValueError(f"ema_alpha must be in [0, 1], got {self.ema_alpha}.")
+        if self.strategy not in SUPPORTED_STRATEGIES:
+            raise ValueError(
+                f"Unknown curriculum strategy {self.strategy!r}; expected one of {sorted(SUPPORTED_STRATEGIES)}."
+            )
+        if self.temperature <= 0:
+            raise ValueError(f"temperature must be positive, got {self.temperature}.")
 
         self.sample_keys = [str(info["index"]) for info in dataset.dataframe["extra_info"]]
         if len(self.sample_keys) != len(set(self.sample_keys)):
@@ -76,6 +115,19 @@ class BridgeCurriculumSampler(Sampler[int]):
         self.order = self._build_order()
 
     def _build_order(self) -> list[int]:
+        if len(self.dataset) < self.batch_size:
+            raise ValueError(
+                f"Dataset size {len(self.dataset)} must contain at least one complete batch of "
+                f"size {self.batch_size}."
+            )
+
+        if self.strategy == SOFTMAX_WITHOUT_REPLACEMENT_STRATEGY:
+            scores = [self.scores[self.sample_keys[index]] for index in range(len(self.dataset))]
+            return build_softmax_order(scores, self.temperature, self.seed + self.epoch)
+
+        return self._build_bridge_order()
+
+    def _build_bridge_order(self) -> list[int]:
         sorted_indices = sorted(
             range(len(self.dataset)),
             key=lambda index: (-self.scores[self.sample_keys[index]], self.tie_rank[index]),
@@ -85,12 +137,6 @@ class BridgeCurriculumSampler(Sampler[int]):
             return build_bridge_order(sorted_indices, self.batch_size, self.bridge_size)
 
         full_batch_size = len(sorted_indices) - remainder
-        if full_batch_size == 0:
-            raise ValueError(
-                f"Dataset size {len(sorted_indices)} must contain at least one complete batch of "
-                f"size {self.batch_size}."
-            )
-
         # Randomly choose the final full batch from the last batch plus the
         # remainder. Keep the chosen samples in difficulty order, and append
         # the deferred samples so DataLoader(drop_last=True) skips only them.

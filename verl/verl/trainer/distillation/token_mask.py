@@ -29,6 +29,24 @@ TokenMaskFn = Callable[
 # Internal metric consumed by the FSDP engine before metrics are reported.
 TOKEN_MASK_KEPT_TOKENS_KEY = "_distillation/token_mask/kept_tokens"
 
+# Metrics computed with the original global response-token denominator and
+# rescaled alongside the masked loss to use the global kept-token denominator.
+TOKEN_MASK_NORMALIZED_METRICS = (
+    "distillation/loss",
+    "distillation/abs_loss",
+    "distillation/kept_signed_gap_mean",
+    "distillation/kept_positive_gap_ratio",
+    "distillation/advantage_abs_mean",
+    "distillation/advantage_clamped_abs_mean",
+    "distillation/advantage_signed_mean",
+    "distillation/advantage_sq_mean",
+    "distillation/advantage_positive_ratio",
+    "distillation/advantage_clamp_fraction",
+    "distillation/advantage_positive_clamp_fraction",
+    "distillation/advantage_negative_clamp_fraction",
+    "distillation/advantage_clamp_excess_abs_mean",
+)
+
 TOKEN_MASK_REGISTRY: dict[str, TokenMaskFn] = {}
 
 
@@ -116,15 +134,15 @@ def apply_token_mask_batch_normalization(
                 if parameter.grad is not None:
                     parameter.grad.mul_(normalization_scale)
 
-    # Keep the reported total loss and distillation/loss metric aligned with the gradient objective.
+    # Keep reported masked metrics aligned with the global kept-token objective.
     for output in output_lst:
         if "loss" in output:
             output["loss"] *= normalization_scale
-        distillation_loss_metric = output.get("metrics", {}).get("distillation/loss")
-        if distillation_loss_metric is not None:
-            distillation_loss_metric.values = [
-                value * normalization_scale for value in distillation_loss_metric.values
-            ]
+        metrics = output.get("metrics", {})
+        for metric_name in TOKEN_MASK_NORMALIZED_METRICS:
+            metric = metrics.get(metric_name)
+            if metric is not None:
+                metric.values = [value * normalization_scale for value in metric.values]
 
     return normalization_scale
 
@@ -152,8 +170,28 @@ def _keep_tokens_below_kl_threshold(
     del response_mask, model_output, data
     assert config.threshold is not None
     # The mask is a selection decision and must not introduce a gradient path.
-    # KL equal to the threshold is masked; only strictly smaller values are kept.
-    return distillation_losses.detach() < config.threshold
+    # Equality is masked. Use the absolute per-token loss so signed estimators
+    # cannot bypass the threshold merely because their value is negative.
+    return distillation_losses.detach().abs() < config.threshold
+
+
+@register_token_mask("abs_log_prob_gap_min")
+def _keep_tokens_at_or_above_absolute_log_prob_gap(
+    distillation_losses: torch.Tensor,
+    response_mask: torch.Tensor,
+    config: "DistillationTokenMaskConfig",
+    model_output: dict[str, Any],
+    data: TensorDict,
+) -> torch.Tensor:
+    """Keep k1 tokens whose absolute Student/Teacher log-prob gap is large enough."""
+    del response_mask, model_output, data
+    assert config.threshold is not None
+    # This mode is config-gated to loss_mode="k1", where the per-token loss is
+    # exactly student_log_prob - teacher_log_prob. The selection decision is
+    # detached, but gradients for kept tokens still flow through the PG loss.
+    # Equality is masked: only abs(logp_student - logp_teacher) > threshold is kept.
+    absolute_gap = distillation_losses.detach().abs()
+    return absolute_gap > config.threshold
 
 
 @register_token_mask("kl_threshold_and_teacher_undercoverage")

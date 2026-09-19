@@ -18,6 +18,7 @@ import copy
 import json
 import logging
 import os
+from numbers import Integral
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -92,7 +93,7 @@ def _normalize_messages(value: Any) -> Optional[list[dict[str, Any]]]:
 
 
 class StudentVllmDagPrefixSelector:
-    """Expose completed DAG nodes and their one-hop frontier to the teacher."""
+    """Expose completed DAG nodes and a configurable number of frontier layers to the teacher."""
 
     _DAG_START_MARKER = "Here is the DAG:\n"
     _DAG_END_MARKER = "\n\nUse the DAG"
@@ -115,10 +116,22 @@ class StudentVllmDagPrefixSelector:
         self.tokenizer = tokenizer
         self.max_tokens = int(config.get("max_tokens", 16))
         self.max_retries = int(config.get("max_retries", 2))
+        lookahead_hops = config.get("lookahead_hops", 1)
+        if isinstance(lookahead_hops, bool) or not isinstance(lookahead_hops, Integral):
+            raise ValueError(
+                "teacher_prompt_selector.lookahead_hops must be a positive integer, "
+                f"got {lookahead_hops!r}."
+            )
+        self.lookahead_hops = int(lookahead_hops)
         if self.max_tokens <= 0:
             raise ValueError(f"teacher_prompt_selector.max_tokens must be positive, got {self.max_tokens}.")
         if self.max_retries < 0:
             raise ValueError(f"teacher_prompt_selector.max_retries must be non-negative, got {self.max_retries}.")
+        if self.lookahead_hops <= 0:
+            raise ValueError(
+                "teacher_prompt_selector.lookahead_hops must be a positive integer, "
+                f"got {self.lookahead_hops}."
+            )
         self.max_model_len = max_model_len
         self.apply_chat_template_kwargs = dict(apply_chat_template_kwargs or {})
         self.apply_chat_template_kwargs["enable_thinking"] = bool(config.get("enable_thinking", False))
@@ -133,7 +146,8 @@ class StudentVllmDagPrefixSelector:
         if not dag:
             return None, self._metadata(fallback=True, reason="empty_or_invalid_dag")
 
-        fallback_frontier = self._frontier_steps(dag, set())
+        fallback_frontier_layers = self._frontier_layers(dag, set(), self.lookahead_hops)
+        fallback_frontier = self._flatten_frontier_layers(fallback_frontier_layers)
         fallback_dag = self._select_dag_nodes(dag, fallback_frontier)
         fallback_prompt = self._render_teacher_prompt(sample_kwargs, dag, fallback_dag)
         response_text = self.tokenizer.decode(response_ids, skip_special_tokens=True)
@@ -148,6 +162,7 @@ class StudentVllmDagPrefixSelector:
                     return fallback_prompt, self._metadata(
                         fallback=True,
                         reason="judge_context_too_long",
+                        frontier_layers=fallback_frontier_layers,
                         frontier_steps=fallback_frontier,
                         selected_steps=fallback_frontier,
                         total_nodes=len(dag),
@@ -174,10 +189,11 @@ class StudentVllmDagPrefixSelector:
                     judge_messages.append({"role": "assistant", "content": raw_output})
                     judge_messages.append({"role": "user", "content": self._FORMAT_RETRY_MESSAGE})
         except Exception as exc:
-            logger.warning("Student vLLM DAG selection failed; keeping only the root DAG nodes.", exc_info=True)
+            logger.warning("Student vLLM DAG selection failed; using fallback DAG frontier layers.", exc_info=True)
             return fallback_prompt, self._metadata(
                 fallback=True,
                 reason=f"selector_error:{type(exc).__name__}",
+                frontier_layers=fallback_frontier_layers,
                 frontier_steps=fallback_frontier,
                 selected_steps=fallback_frontier,
                 total_nodes=len(dag),
@@ -188,6 +204,7 @@ class StudentVllmDagPrefixSelector:
             return fallback_prompt, self._metadata(
                 fallback=True,
                 reason="invalid_achieved_steps",
+                frontier_layers=fallback_frontier_layers,
                 frontier_steps=fallback_frontier,
                 selected_steps=fallback_frontier,
                 total_nodes=len(dag),
@@ -195,7 +212,8 @@ class StudentVllmDagPrefixSelector:
             )
 
         achieved_set = self._prerequisite_closed_steps(dag, set(achieved_steps))
-        frontier_steps = self._frontier_steps(dag, achieved_set)
+        frontier_layers = self._frontier_layers(dag, achieved_set, self.lookahead_hops)
+        frontier_steps = self._flatten_frontier_layers(frontier_layers)
         selected_steps = achieved_set | set(frontier_steps)
         selected_dag = self._select_dag_nodes(dag, selected_steps)
         selected_prompt = self._render_teacher_prompt(sample_kwargs, dag, selected_dag)
@@ -203,6 +221,7 @@ class StudentVllmDagPrefixSelector:
             return fallback_prompt, self._metadata(
                 fallback=True,
                 reason="teacher_prompt_render_failed",
+                frontier_layers=fallback_frontier_layers,
                 frontier_steps=fallback_frontier,
                 selected_steps=fallback_frontier,
                 total_nodes=len(dag),
@@ -214,6 +233,7 @@ class StudentVllmDagPrefixSelector:
             fallback=False,
             reason=None,
             achieved_steps=ordered_achieved_steps,
+            frontier_layers=frontier_layers,
             frontier_steps=frontier_steps,
             selected_steps=[node["step"] for node in selected_dag],
             total_nodes=len(dag),
@@ -289,6 +309,27 @@ class StudentVllmDagPrefixSelector:
             if node["step"] not in achieved_steps and set(node["parents"]).issubset(achieved_steps)
         ]
 
+    @classmethod
+    def _frontier_layers(
+        cls,
+        dag: list[dict[str, Any]],
+        achieved_steps: set[str],
+        lookahead_hops: int,
+    ) -> list[list[str]]:
+        reachable_steps = set(achieved_steps)
+        frontier_layers = []
+        for _ in range(lookahead_hops):
+            layer = cls._frontier_steps(dag, reachable_steps)
+            if not layer:
+                break
+            frontier_layers.append(layer)
+            reachable_steps.update(layer)
+        return frontier_layers
+
+    @staticmethod
+    def _flatten_frontier_layers(frontier_layers: list[list[str]]) -> list[str]:
+        return [step for layer in frontier_layers for step in layer]
+
     @staticmethod
     def _select_dag_nodes(dag: list[dict[str, Any]], selected_steps: set[str] | list[str]) -> list[dict[str, Any]]:
         selected_steps = set(selected_steps)
@@ -339,6 +380,7 @@ class StudentVllmDagPrefixSelector:
         fallback: bool,
         reason: Optional[str],
         achieved_steps: Optional[list[str]] = None,
+        frontier_layers: Optional[list[list[str]]] = None,
         frontier_steps: Optional[list[str]] = None,
         selected_steps: Optional[list[str]] = None,
         total_nodes: int = 0,
@@ -351,6 +393,7 @@ class StudentVllmDagPrefixSelector:
             "fallback": fallback,
             "reason": reason,
             "achieved_steps": achieved_steps,
+            "frontier_layers": frontier_layers or [],
             "frontier_steps": frontier_steps or [],
             "selected_steps": selected_steps or [],
             "achieved_count": len(achieved_steps),

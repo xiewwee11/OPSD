@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 import warnings
 from dataclasses import dataclass, field
 from typing import Optional
@@ -196,6 +197,9 @@ class RolloutConfig(BaseConfig):
     moe_tensor_parallel_size: int = 1
     max_num_batched_tokens: int = 8192
     logprobs_mode: Optional[str] = "processed_logprobs"
+    # Temperature used only when vLLM scores existing prompt tokens. This is
+    # separate from ``temperature``, which controls newly generated tokens.
+    prompt_logprob_temperature: float = 1.0
     scheduling_policy: Optional[str] = "fcfs"
 
     # TODO: enable train_kwargs
@@ -276,6 +280,16 @@ class RolloutConfig(BaseConfig):
 
     def __post_init__(self):
         """Validate the rollout config"""
+        if (
+            isinstance(self.prompt_logprob_temperature, bool)
+            or not math.isfinite(self.prompt_logprob_temperature)
+            or self.prompt_logprob_temperature <= 0
+        ):
+            raise ValueError(
+                "prompt_logprob_temperature must be a finite positive number, "
+                f"but got {self.prompt_logprob_temperature}."
+            )
+
         # Deprecation warning for mode field - only async mode is supported
         if self.mode == "sync":
             raise ValueError(

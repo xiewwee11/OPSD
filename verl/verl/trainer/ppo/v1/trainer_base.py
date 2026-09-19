@@ -413,12 +413,7 @@ class PPOTrainer(ABC):
             # 5. record metrics
             self._compute_metrics(batch, metrics, self.timing_raw, global_steps=self.global_steps, epoch=current_epoch)
 
-            # 6. dump rollout generations if enabled
-            rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
-            if rollout_data_dir:
-                self._log_rollout_data(batch, self.timing_raw, rollout_data_dir)
-
-            # 7. cleanup transfer queue
+            # 6. cleanup transfer queue
             tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
 
             self.logger.log(data=metrics, step=self.global_steps)
@@ -1105,7 +1100,7 @@ class PPOTrainer(ABC):
         print(f"Dumped generations to {filename}")
 
     def _dump_generations(self, inputs, outputs, gts, scores, reward_extra_infos_dict, dump_path):
-        """Dump rollout/validation samples as JSONL asynchronously."""
+        """Dump validation samples as JSONL asynchronously."""
         global_steps = self.global_steps
         future = self._dump_executor.submit(
             self._write_generations,
@@ -1138,51 +1133,6 @@ class PPOTrainer(ABC):
             f.result()
         self._dump_futures.clear()
         self._dump_executor.shutdown(wait=True)
-
-    def _log_rollout_data(self, batch: KVBatchMeta, timing_raw: dict, rollout_data_dir: str):
-        """Fetch rollout data from TransferQueue and dump sorted by uid."""
-        with marked_timer("dump_rollout_generations", timing_raw, color="green"):
-            fields = ["uid", "prompts", "responses", "rm_scores", "reward_model"]
-            data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
-            data["prompts"] = data["prompts"].to_padded_tensor(padding=self.tokenizer.pad_token_id)
-            data["responses"] = data["responses"].to_padded_tensor(padding=self.tokenizer.pad_token_id)
-
-            uids = data.pop("uid").tolist()
-            inputs = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in data["prompts"]]
-            outputs = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in data["responses"]]
-            scores = data["rm_scores"].sum(dim=1).tolist()
-
-            reward_model = data.pop("reward_model", None)
-            if reward_model is not None:
-                gts = [item.get("ground_truth", None) for item in reward_model.tolist()]
-            else:
-                gts = [None] * len(uids)
-
-            # Sort by uid key ({sample}_{rollout}_{output})
-            sort_keys = []
-            for key in batch.keys:
-                parts = key.rsplit("_", 2)
-                if len(parts) == 3:
-                    sort_keys.append((parts[0], int(parts[1]), int(parts[2])))
-                else:
-                    sort_keys.append((key, 0, 0))
-            sorted_indices = sorted(range(len(sort_keys)), key=lambda i: sort_keys[i])
-
-            inputs = [inputs[i] for i in sorted_indices]
-            outputs = [outputs[i] for i in sorted_indices]
-            gts = [gts[i] for i in sorted_indices]
-            scores = [scores[i] for i in sorted_indices]
-
-            reward_extra_infos_dict = {"uid": [batch.keys[i] for i in sorted_indices]}
-
-            self._dump_generations(
-                inputs=inputs,
-                outputs=outputs,
-                gts=gts,
-                scores=scores,
-                reward_extra_infos_dict=reward_extra_infos_dict,
-                dump_path=rollout_data_dir,
-            )
 
     def _val_metrics_update(self, data_sources, sample_uids, reward_extra_infos_dict, sample_turns) -> dict[str, float]:
         data_src2var2metric2val = process_validation_metrics(data_sources, sample_uids, reward_extra_infos_dict)
@@ -1493,7 +1443,7 @@ class PPOTrainer(ABC):
         teacher_data = build_teacher_sampled_token_scoring_batch(data)
         tu.assign_non_tensor(
             teacher_data,
-            temperature=1.0,
+            temperature=self.config.actor_rollout_ref.rollout.temperature,
             calculate_entropy=False,
             compute_loss=False,
             global_token_num=teacher_data["input_ids"].offsets().diff().tolist(),

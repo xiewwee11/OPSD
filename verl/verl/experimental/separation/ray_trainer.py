@@ -362,7 +362,6 @@ class SeparateRayPPOTrainer(RayPPOTrainer):
             batch = self._fit_update_critic(batch)
             batch = self._fit_update_actor(batch)
             self._fit_update_weights()
-            self._fit_dump_data(batch)
 
         self._fit_validate()
         self._fit_save_checkpoint()
@@ -643,14 +642,6 @@ class SeparateRayPPOTrainer(RayPPOTrainer):
             # update weights from trainer to rollout
             with marked_timer("update_weights", timing_raw, color="red"):
                 self.checkpoint_manager.update_weights(self.global_steps)
-
-    def _fit_dump_data(self, batch: DataProto):
-        timing_raw = self.timing_raw
-        reward_extra_infos_dict = self.reward_extra_infos_dict
-        # Log rollout generations if enabled
-        rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
-        if rollout_data_dir:
-            self._log_rollout_data(batch, reward_extra_infos_dict, timing_raw, rollout_data_dir)
 
     def _fit_validate(self):
         metrics = self.metrics

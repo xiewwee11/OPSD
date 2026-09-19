@@ -592,12 +592,16 @@ class AgentLoopWorker:
                 if self.distillation_config.sync_teacher_weights:
                     continuation_teacher_client = self.llm_client
                     teacher_max_model_len = self.rollout_config.max_model_len
+                    teacher_prompt_logprob_temperature = self.rollout_config.prompt_logprob_temperature
                 else:
                     if teacher_client is None or len(teacher_client) != 1:
                         raise ValueError("Teacher continuation requires exactly one dedicated Teacher client.")
                     continuation_teacher_client = next(iter(teacher_client.values()))
                     teacher_model_config = next(iter(self.distillation_config.teacher_models.values()))
                     teacher_max_model_len = teacher_model_config.inference.max_model_len
+                    teacher_prompt_logprob_temperature = (
+                        teacher_model_config.inference.prompt_logprob_temperature
+                    )
 
                 self.teacher_continuation_calculator = TeacherContinuationCalculator(
                     student_client=self.llm_client,
@@ -605,6 +609,8 @@ class AgentLoopWorker:
                     config=self.distillation_config.continuation,
                     student_max_model_len=self.rollout_config.max_model_len,
                     teacher_max_model_len=teacher_max_model_len,
+                    student_prompt_logprob_temperature=self.rollout_config.prompt_logprob_temperature,
+                    teacher_prompt_logprob_temperature=teacher_prompt_logprob_temperature,
                 )
 
             selector_config = config.data.get("teacher_prompt_selector", None)

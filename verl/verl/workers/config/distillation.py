@@ -47,13 +47,14 @@ class DistillationTokenMaskConfig(BaseConfig):
 
     def __post_init__(self):
         combined_mode = "kl_threshold_and_teacher_undercoverage"
-        valid_modes = {"none", "kl_threshold", combined_mode}
+        threshold_modes = {"kl_threshold", "abs_log_prob_gap_min", combined_mode}
+        valid_modes = {"none", *threshold_modes}
         if self.mode not in valid_modes:
             raise ValueError(f"Unsupported token-mask mode: {self.mode}. Supported modes are: {sorted(valid_modes)}")
-        if self.mode in {"kl_threshold", combined_mode}:
+        if self.mode in threshold_modes:
             if self.threshold is None or not math.isfinite(self.threshold) or self.threshold < 0:
                 raise ValueError(
-                    "token_mask.threshold must be a finite non-negative number when using KL-threshold masking."
+                    "token_mask.threshold must be a finite non-negative number for the selected token-mask mode."
                 )
         if self.mode == combined_mode:
             if (
@@ -237,12 +238,19 @@ class DistillationLossConfig(BaseConfig):
             raise ValueError("reverse_kl_topk must use direct distillation (use_policy_gradient=False).")
         if self.loss_settings.use_student_topk and self.use_task_rewards:
             raise ValueError("reverse_kl_topk selected-logits training requires use_task_rewards=False.")
-        if self.token_mask.mode != "none":
+        token_mask_mode = self.token_mask.mode
+        if token_mask_mode == "abs_log_prob_gap_min":
+            if self.loss_mode != "k1" or not self.use_policy_gradient or self.use_task_rewards:
+                raise ValueError(
+                    "token_mask.mode='abs_log_prob_gap_min' requires loss_mode='k1', "
+                    "use_policy_gradient=True, and use_task_rewards=False."
+                )
+        elif token_mask_mode != "none":
             if self.loss_mode != "forward_kl_topk":
-                raise ValueError("Distillation token masking currently supports only loss_mode='forward_kl_topk'.")
+                raise ValueError("KL-based distillation token masking requires loss_mode='forward_kl_topk'.")
             if self.use_policy_gradient or self.use_task_rewards:
                 raise ValueError(
-                    "Distillation token masking requires direct distillation with "
+                    "KL-based distillation token masking requires direct distillation with "
                     "use_policy_gradient=False and use_task_rewards=False."
                 )
 
@@ -251,10 +259,20 @@ class DistillationLossConfig(BaseConfig):
 class DistillationContinuationConfig(BaseConfig):
     """Online teacher-continuation weighting for sampled-token PG-OPD.
 
-    ``max_tokens`` counts the shared Student trigger token plus at most
-    ``max_tokens - 1`` Teacher-generated continuation tokens.
-    ``weight_peak_nll`` is the NLL at which ``L * exp(-L / weight_peak_nll)``
-    reaches its maximum.
+    ``trigger_threshold`` applies to
+    ``d_t = teacher_logp - student_logp`` and both inclusive tails trigger.
+    For ``d_t >= threshold``, ``max_tokens`` counts the retained Student
+    trigger plus at most ``max_tokens - 1`` Teacher-generated tokens. For
+    ``d_t <= -threshold``, the Student trigger is discarded from the auxiliary
+    branch and the Teacher greedily generates at most ``max_tokens`` tokens
+    starting at the trigger position. In both cases the token at the trigger
+    position is the branch anchor and is excluded from the continuation NLL;
+    the NLL covers at most ``max_tokens - 1`` tokens after it. The main
+    on-policy rollout is unchanged.
+    ``positive_beta`` and ``negative_beta`` independently set the NLL where
+    the peak-normalized weight ``(L / beta) * exp(1 - L / beta)`` reaches one
+    for positive and negative ``d_t`` respectively. When either value is
+    omitted, the legacy ``weight_peak_nll`` value is used for that side.
 
     ``max_in_flight`` is enforced per AgentLoopWorker and per independent
     Student/Teacher vLLM client. When both roles use the same client they share
@@ -268,6 +286,8 @@ class DistillationContinuationConfig(BaseConfig):
     trigger_threshold: float = 2.0
     max_tokens: int = 8
     weight_peak_nll: float = 2.5
+    positive_beta: Optional[float] = None
+    negative_beta: Optional[float] = None
     max_in_flight: int = 32
     prompt_score_max_retries: int = 1
 
@@ -282,6 +302,9 @@ class DistillationContinuationConfig(BaseConfig):
             or self.weight_peak_nll <= 0
         ):
             raise ValueError("continuation.weight_peak_nll must be a finite positive number.")
+        for name, value in (("positive_beta", self.positive_beta), ("negative_beta", self.negative_beta)):
+            if value is not None and (isinstance(value, bool) or not math.isfinite(value) or value <= 0):
+                raise ValueError(f"continuation.{name} must be null or a finite positive number.")
         if isinstance(self.max_in_flight, bool) or not isinstance(self.max_in_flight, int) or self.max_in_flight <= 0:
             raise ValueError("continuation.max_in_flight must be a positive integer.")
         if (
@@ -290,6 +313,14 @@ class DistillationContinuationConfig(BaseConfig):
             or self.prompt_score_max_retries < 0
         ):
             raise ValueError("continuation.prompt_score_max_retries must be a non-negative integer.")
+
+    def beta_for_gap(self, preference_gap: float) -> float:
+        """Return the configured beta for the sign of ``teacher_logp - student_logp``."""
+        if preference_gap > 0:
+            return self.positive_beta if self.positive_beta is not None else self.weight_peak_nll
+        if preference_gap < 0:
+            return self.negative_beta if self.negative_beta is not None else self.weight_peak_nll
+        return self.weight_peak_nll
 
 
 @dataclass
