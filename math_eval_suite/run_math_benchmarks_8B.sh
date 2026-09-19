@@ -8,7 +8,7 @@ set -Eeuo pipefail
 SUITE_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE="${WORKSPACE:-/mnt/data/user_workspace/xieweiwei}"
 CHECKPOINT_ROOT="${CHECKPOINT_ROOT:-${WORKSPACE}/OPD/verl/output/qwen3_8b_opsd_think}"
-STEPS="${STEPS:-24 48 72 96 120 144}"
+STEPS="${STEPS:-24 48 72 96}"
 MODEL_NAME_PREFIX="${MODEL_NAME_PREFIX:-qwen3_8b_opsd_think}"
 MODEL_PATHS_FILE="${MODEL_PATHS_FILE:-}"
 
@@ -24,8 +24,8 @@ RESULTS_ROOT="${RESULTS_ROOT:-${SUITE_ROOT}}"
 AUTO_PREPARE="${AUTO_PREPARE:-true}"
 DRY_RUN="${DRY_RUN:-false}"
 
-CONCURRENCY="${CONCURRENCY:-48}"
-MAX_NUM_SEQS="${MAX_NUM_SEQS:-48}"
+CONCURRENCY="${CONCURRENCY:-36}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-36}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.95}"
 USE_SHM="${USE_SHM:-false}"
 ENFORCE_EAGER="${ENFORCE_EAGER:-false}"
@@ -200,7 +200,7 @@ run_one_model() {
     CONCURRENCY="${CONCURRENCY}" \
     N="${N:-8}" \
     PASS_K="${PASS_K:-${N:-8}}" \
-    MAX_TOKENS="${MAX_TOKENS:-12288}" \
+    MAX_TOKENS="${MAX_TOKENS:-16384}" \
     TEMPERATURE="${TEMPERATURE:-0.6}" \
     TOP_P="${TOP_P:-1.0}" \
     TOP_K="${TOP_K:--1}" \
