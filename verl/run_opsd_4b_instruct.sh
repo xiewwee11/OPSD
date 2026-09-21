@@ -8,7 +8,7 @@ set -euo pipefail
 #   2. LOSS_TOP_K selects the teacher support for the distillation loss.
 #      Both teacher and student are renormalized on that support.
 
-SCRIPT_DIR="/mnt/data/user_workspace/xieweiwei/OPD/verl"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # Run against the checked-out verl source, regardless of the caller's current
 # directory.  Otherwise Python can import an older installed `verl`, whose
@@ -30,8 +30,8 @@ fi
 
 STUDENT_MODEL="${STUDENT_MODEL:-/Qwen3-4B}"
 TEACHER_MODEL="${TEACHER_MODEL:-/Qwen3-4B}"
-TRAIN_FILE="${TRAIN_FILE:-${SCRIPT_DIR}/limo_sparse.parquet}"
-VAL_FILE="${VAL_FILE:-${SCRIPT_DIR}/limo_val.parquet}"
+TRAIN_FILE="${TRAIN_FILE:-${SCRIPT_DIR}/../limo_sparse.parquet}"
+VAL_FILE="${VAL_FILE:-${SCRIPT_DIR}/../limo_val.parquet}"
 
 for required_path in "${STUDENT_MODEL}" "${TEACHER_MODEL}" "${TRAIN_FILE}" "${VAL_FILE}"; do
     if [[ ! -e "${required_path}" ]]; then

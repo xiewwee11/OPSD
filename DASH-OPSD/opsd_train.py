@@ -1,6 +1,45 @@
 import os
 import wandb
 
+
+def _relax_peft_torchao_check() -> None:
+    """peft>=0.19 raises if torchao exists but is older than 0.16.
+
+    This cluster ships torchao 0.9.0 inside the verl environment. DASH uses
+    vanilla LoRA. peft.lora binds `is_torchao_available` at import time, so
+    both the source module and that alias have to be patched.
+    """
+    def _torchao_unavailable(*_args, **_kwargs):
+        return False
+
+    modules = []
+    try:
+        import peft.import_utils as peft_import_utils
+        modules.append(peft_import_utils)
+    except Exception:
+        return
+    try:
+        import peft.tuners.lora.torchao as peft_lora_torchao
+        modules.append(peft_lora_torchao)
+    except Exception:
+        pass
+
+    for module in modules:
+        checker = getattr(module, "is_torchao_available", None)
+        if checker is None:
+            continue
+        try:
+            if checker():
+                continue
+        except ImportError:
+            pass
+        if hasattr(checker, "cache_clear"):
+            checker.cache_clear()
+        setattr(module, "is_torchao_available", _torchao_unavailable)
+
+
+_relax_peft_torchao_check()
+
 from datasets import load_dataset
 from transformers import AutoTokenizer, GenerationConfig
 
@@ -16,6 +55,8 @@ from trl import (
 from trl.experimental.gold import GOLDConfig
 from opsd_trainer import OPSDTrainer
 from dataclasses import dataclass, field
+
+_relax_peft_torchao_check()
 
 # Enable logging in a Hugging Face Space
 os.environ.setdefault("TRACKIO_SPACE_ID", "trl-trackio")
@@ -527,6 +568,7 @@ if __name__ == "__main__":
     else:
         dataset = load_dataset("siyanzhao/Openthoughts_math_30k_opsd")
     train_dataset = dataset["train"]
+    _relax_peft_torchao_check()
 
     trainer = OPSDTrainer(
         model=model_args.model_name_or_path,

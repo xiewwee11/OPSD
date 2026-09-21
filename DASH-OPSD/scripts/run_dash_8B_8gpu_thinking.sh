@@ -66,9 +66,9 @@ export WANDB_SILENT="${WANDB_SILENT:-true}"
 
 # Qwen/Qwen3-8B is downloaded once into the shared HF cache when MODEL is not
 # a local path. Point MODEL at a pre-downloaded checkpoint to avoid startup I/O.
-MODEL="${MODEL:-Qwen/Qwen3-8B}"
-TRAIN_DATASET="${TRAIN_DATASET:-/mnt/data/user_workspace/xieweiwei/OPD/verl/limo_solution.parquet}"
-EVAL_DATASET="${EVAL_DATASET:-/mnt/data/user_workspace/xieweiwei/OPD/verl/limo_val.parquet}"
+MODEL="${MODEL:-/dutianyi/data/safety_verifier/models/Qwen3-8B}"
+TRAIN_DATASET="${TRAIN_DATASET:-/dutianyi/OPSD/limo_solution.parquet}"
+EVAL_DATASET="${EVAL_DATASET:-/dutianyi/OPSD/limo_val.parquet}"
 ACCELERATE_CONFIG="${ACCELERATE_CONFIG:-${REPO_ROOT}/accelerate_8gpu_8b.yaml}"
 OUTPUT_ROOT="${OUTPUT_ROOT:-${REPO_ROOT}/runs/dash_8b_8gpu_thinking}"
 RUN_TAG="${RUN_TAG:-dash_8b_8gpu_think}"
@@ -152,6 +152,7 @@ TRAIN_ARGS=(
     --save_total_limit "${SAVE_TOTAL_LIMIT}"
     --logging_steps 2
     --dataloader_num_workers "${DATALOADER_WORKERS}"
+    --report_to none
     --tf32 true
 
     --attn_implementation flash_attention_2

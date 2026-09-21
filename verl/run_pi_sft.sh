@@ -9,7 +9,7 @@ export HYDRA_FULL_ERROR=1
 
 MODEL_PATH="${MODEL_PATH:-/Qwen3-4B}"
 TRAIN_FILE="${TRAIN_FILE:-${SCRIPT_DIR}/../sft.parquet}"
-OUTPUT_DIR="${OUTPUT_DIR:-${SCRIPT_DIR}/output/qwen3_4b_pi_sft}"
+OUTPUT_DIR="${OUTPUT_DIR:-${SCRIPT_DIR}/output/qwen3_4b_pi_sft_0905r3}"
 
 NGPUS_PER_NODE="${NGPUS_PER_NODE:-8}"
 TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-32}"
@@ -21,6 +21,7 @@ TOTAL_EPOCHS="${TOTAL_EPOCHS:-4}"
 SAVE_FREQ="${SAVE_FREQ:-after_each_epoch}"
 PROJECT_NAME="${PROJECT_NAME:-sft}"
 EXPERIMENT_NAME="${EXPERIMENT_NAME:-qwen3_4b_pi_sft}"
+RESUME_MODE="${RESUME_MODE:-disable}"
 
 cd "${SCRIPT_DIR}"
 
@@ -58,7 +59,7 @@ torchrun --standalone --nnodes=1 --nproc_per_node="${NGPUS_PER_NODE}" \
     trainer.total_epochs="${TOTAL_EPOCHS}" \
     trainer.save_freq="${SAVE_FREQ}" \
     trainer.test_freq=-1 \
-    trainer.resume_mode=auto \
+    trainer.resume_mode="${RESUME_MODE}" \
     trainer.default_local_dir="${OUTPUT_DIR}" \
     trainer.project_name="${PROJECT_NAME}" \
     trainer.experiment_name="${EXPERIMENT_NAME}" \
